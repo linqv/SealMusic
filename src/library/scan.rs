@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -21,25 +22,59 @@ fn audio_paths(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         })
         .collect())
 }
-fn read_track(path: &Path) -> Option<Arc<Track>> {
+
+fn read_raw_track(path: &Path) -> Option<Track> {
     match read_meta_info(path) {
-        Ok(track) => Some(Arc::new(track)),
+        Ok(track) => Some(track),
         Err(err) => {
             log::warn!("{}: {err}", path.display());
             None
         }
     }
 }
+
+fn intern_shared(pool: &mut HashSet<slint::SharedString>, value: &mut slint::SharedString) {
+    // Strings <= 23 bytes are already stored inline by SharedString without heap allocation.
+    if value.len() <= 23 {
+        return;
+    }
+    if let Some(existing) = pool.get(value.as_str()) {
+        *value = existing.clone();
+    } else {
+        pool.insert(value.clone());
+    }
+}
+
+fn finalize_tracks(raw: Vec<Track>) -> Vec<Arc<Track>> {
+    let mut pool = HashSet::new();
+    raw.into_iter()
+        .map(|mut track| {
+            intern_shared(&mut pool, &mut track.artist);
+            intern_shared(&mut pool, &mut track.album);
+            Arc::new(track)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn read_track(path: &Path) -> Option<Arc<Track>> {
+    read_raw_track(path).map(Arc::new)
+}
+
 pub fn scan(dir: &Path) -> std::io::Result<Vec<Arc<Track>>> {
     let paths = audio_paths(dir)?;
     if paths.len() < 32 {
-        return Ok(paths.iter().filter_map(|p| read_track(p)).collect());
+        return Ok(finalize_tracks(paths.iter().filter_map(|p| read_raw_track(p)).collect()));
     }
     let threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2);
-    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-        return Ok(pool.install(|| paths.par_iter().filter_map(|p| read_track(p)).collect()));
+    if let Ok(pool) =
+        rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(512 * 1024).build()
+    {
+        let raw: Vec<Track> =
+            pool.install(|| paths.par_iter().filter_map(|p| read_raw_track(p)).collect());
+        return Ok(finalize_tracks(raw));
     }
-    Ok(paths.iter().filter_map(|p| read_track(p)).collect())
+    Ok(finalize_tracks(paths.iter().filter_map(|p| read_raw_track(p)).collect()))
 }
 
 pub fn sort(tracks: &mut [Arc<Track>], key: SortKey, ascending: bool) {
@@ -131,16 +166,16 @@ mod tests {
         ];
 
         sort(&mut tracks, SortKey::Title, true);
-        let ids: Vec<_> = tracks.iter().map(|t| t.id.0.as_str()).collect();
+        let ids: Vec<_> = tracks.iter().map(|t| t.id.as_str()).collect();
         // Plain codepoint order: 'S' < '中' (U+4E2D) < '啊' (U+554A), never pinyin ('啊' before '中').
         assert_eq!(ids, ["a", "b", "d", "c"]);
 
         sort(&mut tracks, SortKey::Title, false);
-        let ids_desc: Vec<_> = tracks.iter().map(|t| t.id.0.as_str()).collect();
+        let ids_desc: Vec<_> = tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids_desc, ["c", "d", "b", "a"]);
 
         sort(&mut tracks, SortKey::Artist, true);
-        let artists: Vec<_> = tracks.iter().map(|t| t.id.0.as_str()).collect();
+        let artists: Vec<_> = tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(artists, ["a", "c", "d", "b"]);
 
         sort(&mut tracks, SortKey::Duration, true);
@@ -160,16 +195,17 @@ mod tests {
 
         assert!(search("", &tracks).is_empty());
 
-        let hits: Vec<_> = search("ALPHA", &tracks).into_iter().map(|t| t.id.0.clone()).collect();
+        let hits = search("ALPHA", &tracks);
+        let hits: Vec<_> = hits.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(hits, ["exact", "prefix", "partial", "artist"]);
 
         let unicode = vec![
             make_track("cjk", "晴天", "周杰伦", 240),
             make_track("accent", "Über", "Björk", 200),
         ];
-        assert_eq!(search("周杰伦", &unicode)[0].id.0, "cjk");
-        assert_eq!(search("über", &unicode)[0].id.0, "accent");
-        assert_eq!(search("BJÖRK", &unicode)[0].id.0, "accent");
+        assert_eq!(search("周杰伦", &unicode)[0].id.as_str(), "cjk");
+        assert_eq!(search("über", &unicode)[0].id.as_str(), "accent");
+        assert_eq!(search("BJÖRK", &unicode)[0].id.as_str(), "accent");
     }
 }
 

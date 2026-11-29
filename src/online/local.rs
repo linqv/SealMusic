@@ -7,11 +7,11 @@ pub fn local_action(track: &Track, name: &str) -> Value {
     let path = track.local_path().expect("local source action");
     let seconds = track.duration.as_secs();
     let info = json!({
-        "name": track.title, "singer": track.artist, "source": "local",
+        "name": track.title.as_str(), "singer": track.artist.as_str(), "source": "local",
         "songmid": path.to_string_lossy(), "filePath": path.to_string_lossy(),
         "ext": path.extension().unwrap_or_default().to_string_lossy(),
         "interval": format!("{:02}:{:02}", seconds / 60, seconds % 60),
-        "albumName": track.album, "albumId": "", "img": "", "types": [], "_types": {}, "typeUrl": {}
+        "albumName": track.album.as_str(), "albumId": "", "img": "", "types": [], "_types": {}, "typeUrl": {}
     });
     json!({"source": "local", "action": name, "info": {"type": (name != "musicUrl").then_some("music"), "musicInfo": info}})
 }
@@ -46,7 +46,7 @@ pub async fn enhance(
         && script.supports_local("pic")
         && let Ok(url) = session.resolve(&local_action(track, "pic")).await
         && let Some(client) = super::api_client()
-        && let Some(decoded) = details::fetch_cover(client, &url, None).await
+        && let Some(decoded) = details::fetch_cover(&client, &url, None).await
     {
         details = TrackDetails {
             lyrics: details.lyrics,

@@ -63,7 +63,7 @@ Instructions for AI coding agents working in this repository.
 - **Audio & tags:** Supported extensions `mp3`, `flac`, `wav`, `ogg`; `lofty` reads tags/covers; cover falls back to `ui/cover.svg`; Linux font defaults to `Noto Sans CJK SC`.
 
 ## Pitfalls
-- Slint is pinned to `=1.19.0` in both `[dependencies]` and `[build-dependencies]` — keep versions aligned.
+- Slint is pinned to `=1.19.1` in both `[dependencies]` and `[build-dependencies]` — keep versions aligned.
 - `mpris-server` is pinned to `"0.9"` (Linux-only); check `mpris_dbus_roundtrip` after any MPRIS or `TrackId` changes.
 - `build.rs` uses `slint_build::CompilerConfiguration` with style `fluent` and `with_bundled_translations("lang")`. Run `i18n-update` whenever Slint `@tr(...)` text changes.
 - `single-instance` (`APP_ID = "sealmusic"`) prevents duplicate instances — do not remove.

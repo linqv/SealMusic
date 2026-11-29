@@ -2,7 +2,7 @@
 //! a random-access decoder once EOF and the byte limit have both been verified.
 use std::{
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     os::unix::fs::FileExt,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
@@ -19,17 +19,15 @@ use crate::{
 };
 
 type Audio = Box<dyn Source + Send + Sync>;
-type FileAudio = Decoder<BufReader<File>>;
 
 #[derive(Default)]
 struct Progress {
     written: u64,
     finished: bool,
     probed: bool,
+    valid_file: bool,
     failure: Option<Failure>,
     cancelled: bool,
-    // Prepared off the audio thread. The streaming source takes it on the first seek.
-    file_decoder: Option<FileAudio>,
     seekable: bool,
     duration: Option<Duration>,
     details: Option<TrackDetails>,
@@ -110,9 +108,28 @@ impl Seek for PosReader<'_> {
 }
 
 impl Cache {
+    fn open_file_decoder(&self, context: &str) -> Option<Decoder<io::BufReader<File>>> {
+        let mut file = match self.file.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("Media tempfile clone error ({context}): {e}");
+                return None;
+            }
+        };
+        if let Err(e) = file.seek(SeekFrom::Start(0)) {
+            log::warn!("Media tempfile rewind error ({context}): {e}");
+            return None;
+        }
+        match Decoder::try_from(file) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                log::warn!("Audio decode failed ({context}): {e}");
+                None
+            }
+        }
+    }
+
     fn probe_complete_file(&self, context: &str) {
-        // The writer and progressive reader use positional I/O. Only this
-        // decoder uses the file cursor, which is still at the beginning.
         let written = self.progress.lock().unwrap().written;
         let embedded = metadata::read_details_from_reader(PosReader {
             file: &self.file,
@@ -121,42 +138,37 @@ impl Cache {
         });
         let embedded =
             (embedded.cover.is_some() || !embedded.lyrics.is_empty()).then_some(embedded);
-        let mut decoder = match self.file.try_clone() {
-            Ok(f) => match Decoder::try_from(f) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    log::warn!("Audio decode failed ({context}): {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                log::warn!("Media tempfile clone error ({context}): {e}");
-                None
+        // Probe duration/seekability, then drop the temporary decoder immediately so
+        // non-seeked streams never hold a second Symphonia instance or duplicate FD.
+        let (valid_file, duration, seekable) = match self.open_file_decoder(context) {
+            Some(mut decoder) => {
+                let duration = decoder.total_duration();
+                let seekable = decoder.try_seek(Duration::ZERO).is_ok();
+                (true, duration, seekable)
             }
+            None => (false, None, false),
         };
-        let duration = decoder.as_ref().and_then(Source::total_duration);
-        let seekable = decoder.as_mut().is_some_and(|audio| audio.try_seek(Duration::ZERO).is_ok());
         let mut p = self.progress.lock().unwrap();
+        p.valid_file = valid_file;
         p.duration = duration;
         p.seekable = seekable;
-        p.file_decoder = decoder;
         p.details = embedded;
         p.probed = true;
         self.changed.notify_all();
     }
 
-    fn decoder(self: &Arc<Self>, resume: bool, context: &str) -> Result<Audio> {
+    fn decoder(self: &Arc<Self>, resume: bool, context: &str) -> Result<(Audio, bool)> {
         if !resume {
             let reader = Reader {
                 cache: self.clone(),
                 offset: 0,
             };
             if let Ok(audio) = Decoder::builder().with_data(reader).with_seekable(false).build() {
-                return Ok(Box::new(audio));
+                return Ok((Box::new(audio), false));
             }
         }
         // Containers with a trailing index and saved positions require the complete file.
-        let mut p = self
+        let p = self
             .changed
             .wait_while(self.progress.lock().unwrap(), |p| {
                 !p.probed && !p.cancelled && p.failure.is_none()
@@ -168,9 +180,13 @@ impl Cache {
         if p.cancelled {
             return Err((OnlineIssue::Transfer, context.into()));
         }
-        p.file_decoder
-            .take()
-            .map(|audio| Box::new(audio) as Audio)
+        let valid = p.valid_file;
+        drop(p);
+        if !valid {
+            return Err((OnlineIssue::Decode, context.into()));
+        }
+        self.open_file_decoder(context)
+            .map(|audio| (Box::new(audio) as Audio, true))
             .ok_or_else(|| (OnlineIssue::Decode, context.into()))
     }
 }
@@ -205,6 +221,7 @@ impl Stream {
 struct StreamAudio {
     audio: Audio,
     cache: Arc<Cache>,
+    using_file: bool,
 }
 
 impl Iterator for StreamAudio {
@@ -227,13 +244,11 @@ impl Source for StreamAudio {
         self.audio.total_duration()
     }
     fn try_seek(&mut self, pos: Duration) -> std::result::Result<(), rodio::source::SeekError> {
-        let ready = self.cache.progress.lock().unwrap().file_decoder.take();
-        if let Some(mut audio) = ready {
-            if let Err(err) = audio.try_seek(pos) {
-                self.cache.progress.lock().unwrap().file_decoder = Some(audio);
-                return Err(err);
-            }
+        let can_switch_to_file = !self.using_file && self.cache.progress.lock().unwrap().seekable;
+        if can_switch_to_file && let Some(mut audio) = self.cache.open_file_decoder("seek") {
+            audio.try_seek(pos)?;
             self.audio = Box::new(audio);
+            self.using_file = true;
             return Ok(());
         }
         self.audio.try_seek(pos)
@@ -252,32 +267,66 @@ async fn receive(
     context: &str,
 ) -> Result<()> {
     let transfer = || (OnlineIssue::Transfer, context.to_owned());
-    let mut written = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|e| {
-        log::warn!("Media stream error ({context}): {}", e.without_url());
-        transfer()
-    })? {
-        let len = chunk.len() as u64;
-        if len > limit - written {
-            log::warn!("Media download exceeded limit ({context})");
-            return Err((OnlineIssue::Transfer, "256 MiB".into()));
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let writer_cache = Arc::clone(cache);
+    let writer = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut offset = 0u64;
+        while let Some(buf) = chunk_rx.blocking_recv() {
+            writer_cache.file.write_all_at(&buf, offset)?;
+            offset += buf.len() as u64;
+            writer_cache.progress.lock().unwrap().written = offset;
+            writer_cache.changed.notify_all();
         }
-        let dest = cache.clone();
-        tokio::task::spawn_blocking(move || dest.file.write_all_at(&chunk, written))
-            .await
-            .map_err(|e| {
-                log::warn!("Media write task failed ({context}): {e}");
-                transfer()
-            })?
-            .map_err(|e| {
+        Ok(())
+    });
+
+    const BATCH_BYTES: usize = 64 * 1024;
+    let mut staged = Vec::new();
+    let mut written = 0u64;
+    let mut primed_flushed = false;
+    let stream_res: Result<()> = async {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            log::warn!("Media stream error ({context}): {}", e.without_url());
+            transfer()
+        })? {
+            let len = chunk.len() as u64;
+            if len > limit - written {
+                log::warn!("Media download exceeded limit ({context})");
+                return Err((OnlineIssue::Transfer, "256 MiB".into()));
+            }
+            written += len;
+            staged.extend_from_slice(&chunk);
+            // Flush initial header bytes immediately so progressive decode starts without delay,
+            // then coalesce subsequent small TLS records into 64 KiB writes.
+            if !primed_flushed || staged.len() >= BATCH_BYTES {
+                primed_flushed = true;
+                let batch = std::mem::take(&mut staged);
+                if chunk_tx.send(batch).await.is_err() {
+                    return Err(transfer());
+                }
+            }
+        }
+        if !staged.is_empty() && chunk_tx.send(staged).await.is_err() {
+            return Err(transfer());
+        }
+        Ok(())
+    }
+    .await;
+    drop(chunk_tx);
+
+    let write_res = writer
+        .await
+        .map_err(|e| {
+            log::warn!("Media write task failed ({context}): {e}");
+            transfer()
+        })
+        .and_then(|res| {
+            res.map_err(|e| {
                 log::warn!("Media tempfile write error ({context}): {e}");
                 transfer()
-            })?;
-        written += len;
-        cache.progress.lock().unwrap().written = written;
-        cache.changed.notify_all();
-    }
-    Ok(())
+            })
+        });
+    stream_res.and(write_res)
 }
 
 pub(super) async fn download_and_decode(
@@ -330,7 +379,7 @@ pub(super) async fn download_and_decode(
     };
     let label = context.to_owned();
     let src = cache.clone();
-    let audio =
+    let (audio, using_file) =
         tokio::task::spawn_blocking(move || src.decoder(resume, &label)).await.map_err(|e| {
             log::warn!("Audio decode task failed ({context}): {e}");
             (OnlineIssue::Decode, context.to_owned())
@@ -340,6 +389,7 @@ pub(super) async fn download_and_decode(
         source: Box::new(StreamAudio {
             audio,
             cache,
+            using_file,
         }),
         stream: Some(stream),
     })

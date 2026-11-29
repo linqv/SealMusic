@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -45,18 +45,45 @@ async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Option<V
     Some(bytes)
 }
 
-pub(super) fn api_client() -> Option<&'static reqwest::Client> {
-    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|e| log::warn!("Could not build online HTTP client: {e}"))
-                .ok()
-        })
-        .as_ref()
+static API_CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
+static LX_CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
+
+pub(super) fn api_client() -> Option<reqwest::Client> {
+    let mut slot = API_CLIENT.lock().unwrap();
+    if let Some(client) = slot.as_ref() {
+        return Some(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| log::warn!("Could not build online HTTP client: {e}"))
+        .ok()?;
+    *slot = Some(built.clone());
+    Some(built)
+}
+
+fn lx_client() -> Option<reqwest::Client> {
+    let mut slot = LX_CLIENT.lock().unwrap();
+    if let Some(client) = slot.as_ref() {
+        return Some(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| log::warn!("Could not build LX HTTP client: {e}"))
+        .ok()?;
+    *slot = Some(built.clone());
+    Some(built)
+}
+
+pub(crate) fn drop_idle_clients() {
+    *API_CLIENT.lock().unwrap() = None;
+    *LX_CLIENT.lock().unwrap() = None;
 }
 
 pub(crate) fn sanitize_log(msg: &str) -> String {
@@ -78,6 +105,17 @@ pub(crate) fn sanitize_log(msg: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(input);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn find_http_scheme(s: &str) -> Option<usize> {
@@ -103,13 +141,10 @@ pub fn is_quality(quality: &str) -> bool {
     QUALITIES.contains(&quality)
 }
 
-fn quality_order(available: &[String], preferred: &str) -> Vec<String> {
+fn quality_order(available: &[&str], preferred: &str) -> Vec<String> {
     let mut order = Vec::with_capacity(available.len());
     let mut push_unique = |q: &str| {
-        if !q.is_empty()
-            && available.iter().any(|item| item == q)
-            && !order.iter().any(|existing| existing == q)
-        {
+        if !q.is_empty() && available.contains(&q) && !order.iter().any(|existing| existing == q) {
             order.push(q.to_owned());
         }
     };
@@ -140,8 +175,8 @@ fn field_error(platform: &str, field: &str) -> Failure {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "SavedOnlineTrack")]
 pub struct OnlineTrack {
-    // A JSON string keeps nulls, platform extensions and numeric IDs intact in TOML.
-    music_info: String,
+    // Shared by quality variants; still serialized as the original JSON string in TOML.
+    music_info: Arc<str>,
     pub quality: String,
     #[serde(skip)]
     fields: Option<Arc<OnlineTrackFields>>,
@@ -155,12 +190,12 @@ struct SavedOnlineTrack {
 
 #[derive(Debug, PartialEq)]
 struct OnlineTrackFields {
-    source: String,
+    source: slint::SharedString,
     id: TrackId,
-    qualities: Vec<String>,
-    title: String,
-    artist: String,
-    album: String,
+    qualities: Box<[slint::SharedString]>,
+    title: slint::SharedString,
+    artist: slint::SharedString,
+    album: slint::SharedString,
     duration: Duration,
 }
 
@@ -176,20 +211,33 @@ impl OnlineTrackFields {
         if source == "kg" {
             id.make_ascii_lowercase();
         }
-        let hash = Sha256::digest(format!("{source}\0{id}").as_bytes());
+        let hash = sha256_hex(format!("{source}\0{id}").as_bytes());
         let duration = info["interval"]
             .as_str()
             .and_then(|s| s.split_once(':'))
             .and_then(|(m, s)| m.parse::<u64>().ok()?.checked_mul(60)?.checked_add(s.parse().ok()?))
             .unwrap_or_default();
-        Some(Self {
-            source: source.into(),
-            id: TrackId(format!("/dev/sealmusic/track/online_{hash:x}")),
-            qualities: info["_types"]
+        let qualities: Vec<slint::SharedString> = if let Some(arr) = info["types"].as_array() {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                if let Some(ty) = entry["type"].as_str()
+                    && !out.iter().any(|existing: &slint::SharedString| existing == ty)
+                {
+                    out.push(ty.into());
+                }
+            }
+            out
+        } else {
+            info["_types"]
                 .as_object()
                 .into_iter()
-                .flat_map(|types| types.keys().cloned())
-                .collect(),
+                .flat_map(|types| types.keys().map(|k| slint::SharedString::from(k.as_str())))
+                .collect()
+        };
+        Some(Self {
+            source: source.into(),
+            id: TrackId(format!("/dev/sealmusic/track/online_{hash}").into()),
+            qualities: qualities.into_boxed_slice(),
             title: info["name"].as_str().unwrap_or_default().into(),
             artist: info["singer"].as_str().unwrap_or_default().into(),
             album: info["albumName"].as_str().unwrap_or_default().into(),
@@ -198,25 +246,37 @@ impl OnlineTrackFields {
     }
 
     fn allocated_bytes(&self) -> usize {
+        let str_heap = |s: &slint::SharedString| {
+            if s.len() > 23 {
+                s.len()
+            } else {
+                0
+            }
+        };
         std::mem::size_of::<Self>()
-            + self.source.capacity()
-            + self.id.0.capacity()
-            + self.title.capacity()
-            + self.artist.capacity()
-            + self.album.capacity()
-            + self.qualities.capacity() * std::mem::size_of::<String>()
-            + self.qualities.iter().map(String::capacity).sum::<usize>()
+            + str_heap(&self.source)
+            + self.id.0.len()
+            + str_heap(&self.title)
+            + str_heap(&self.artist)
+            + str_heap(&self.album)
+            + std::mem::size_of_val(&*self.qualities)
+            + self.qualities.iter().map(str_heap).sum::<usize>()
     }
 }
 
 impl From<SavedOnlineTrack> for OnlineTrack {
     fn from(saved: SavedOnlineTrack) -> Self {
-        let fields = serde_json::from_str(&saved.music_info)
-            .ok()
-            .and_then(|info| OnlineTrackFields::parse(&info))
-            .map(Arc::new);
+        let mut parsed = serde_json::from_str::<Value>(&saved.music_info).ok();
+        let fields = parsed.as_ref().and_then(OnlineTrackFields::parse).map(Arc::new);
+        let music_info: Arc<str> = if let Some(Value::Object(map)) = parsed.as_mut()
+            && map.remove("_types").is_some()
+        {
+            parsed.unwrap().to_string().into()
+        } else {
+            saved.music_info.into()
+        };
         Self {
-            music_info: saved.music_info,
+            music_info,
             quality: saved.quality,
             fields,
         }
@@ -225,7 +285,7 @@ impl From<SavedOnlineTrack> for OnlineTrack {
 
 impl OnlineTrack {
     pub(crate) fn metadata_bytes(&self) -> usize {
-        self.music_info.capacity()
+        self.music_info.len()
             + self.quality.capacity()
             + self.fields.as_deref().map_or(0, OnlineTrackFields::allocated_bytes)
     }
@@ -255,18 +315,18 @@ impl OnlineTrack {
         {
             return Err(err(key));
         }
-        let mut by_quality = serde_json::Map::new();
         for entry in info["types"].as_array().ok_or_else(|| err("types"))? {
-            let ty = entry["type"].as_str().ok_or_else(|| err("types[].type"))?;
+            entry["type"].as_str().ok_or_else(|| err("types[].type"))?;
             if source == "kg" && entry["hash"].as_str().is_none_or(str::is_empty) {
                 return Err(err("types[].hash"));
             }
-            by_quality.insert(ty.into(), entry.clone());
         }
-        info["_types"] = Value::Object(by_quality);
+        if let Some(map) = info.as_object_mut() {
+            map.remove("_types");
+        }
         let fields = OnlineTrackFields::parse(&info).ok_or_else(|| field_error("LX", "data"))?;
         Ok(Self {
-            music_info: info.to_string(),
+            music_info: info.to_string().into(),
             quality: String::new(),
             fields: Some(Arc::new(fields)),
         })
@@ -286,25 +346,38 @@ impl OnlineTrack {
     }
 
     pub(super) fn info(&self) -> Value {
-        serde_json::from_str(&self.music_info).unwrap_or(Value::Null)
+        let mut info: Value = serde_json::from_str(&self.music_info).unwrap_or(Value::Null);
+        if info.is_object() && info.get("_types").is_none() {
+            let mut by_quality = serde_json::Map::new();
+            if let Some(arr) = info["types"].as_array() {
+                for entry in arr {
+                    if let Some(ty) = entry["type"].as_str() {
+                        by_quality.insert(ty.into(), entry.clone());
+                    }
+                }
+            }
+            info["_types"] = Value::Object(by_quality);
+        }
+        info
     }
 
-    pub fn qualities(&self, script: Option<&Script>) -> Vec<String> {
-        let Some(fields) = &self.fields else {
-            return Vec::new();
-        };
-        script
-            .filter(|s| s.enabled)
-            .and_then(|s| s.platforms.get(&fields.source))
-            .into_iter()
-            .flatten()
-            .filter(|quality| fields.qualities.contains(quality))
-            .cloned()
-            .collect()
+    pub fn available_qualities<'a>(
+        &'a self,
+        script: Option<&'a Script>,
+    ) -> impl Iterator<Item = &'a str> {
+        self.fields.iter().flat_map(move |fields| {
+            script
+                .filter(|s| s.enabled)
+                .and_then(|s| s.platforms.get(fields.source.as_str()))
+                .into_iter()
+                .flatten()
+                .filter(|quality| fields.qualities.iter().any(|q| q == quality.as_str()))
+                .map(String::as_str)
+        })
     }
 
     pub fn ordered_qualities(&self, script: Option<&Script>, preferred: &str) -> Vec<String> {
-        quality_order(&self.qualities(script), preferred)
+        quality_order(&self.available_qualities(script).collect::<Vec<_>>(), preferred)
     }
 
     pub fn action(&self) -> Value {
@@ -402,10 +475,13 @@ impl Script {
     }
 
     async fn initialize(raw: String, alert: lx_probe::AlertHandler) -> Result<lx_probe::Session> {
-        lx_probe::Session::initialize_with_alert(raw, "--lx-worker", alert).await.map_err(|e| {
-            log::warn!("LX source initialization failed: {}", sanitize_log(&format!("{e:#}")));
-            (OnlineIssue::Initialization, String::new())
-        })
+        let client = lx_client().ok_or((OnlineIssue::Initialization, String::new()))?;
+        lx_probe::Session::initialize_with_client(raw, "--lx-worker", client, alert).await.map_err(
+            |e| {
+                log::warn!("LX source initialization failed: {}", sanitize_log(&format!("{e:#}")));
+                (OnlineIssue::Initialization, String::new())
+            },
+        )
     }
 
     pub fn path(&self) -> Result<PathBuf> {
@@ -461,7 +537,7 @@ impl Script {
                 log::warn!("LX source read task failed: {e}");
                 (OnlineIssue::ScriptFile, String::new())
             })??;
-        let id = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        let id = sha256_hex(raw.as_bytes());
         if saved.as_ref().is_some_and(|script| script.id != id) {
             log::warn!("Stored LX source content does not match its ID");
             return Err((OnlineIssue::ScriptFile, String::new()));
@@ -570,6 +646,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(kg_upper.track().unwrap().id, kg_lower.track().unwrap().id);
+        let mut chosen = kg_upper.clone();
+        chosen.quality = "128k".into();
+        let track = chosen.track().unwrap();
+        let TrackOrigin::Online(origin) = &track.origin else {
+            panic!("expected online track")
+        };
+        assert!(Arc::ptr_eq(&origin.music_info, &kg_upper.music_info));
+        assert_eq!(origin.quality, "128k");
+        assert!(kg_upper.quality.is_empty());
         let toml = toml::to_string(&kg_upper).unwrap();
         let saved: toml::Table = toml.parse().unwrap();
         assert_eq!(saved.len(), 2);
@@ -605,7 +690,9 @@ mod tests {
 
     #[test]
     fn quality_order_prioritizes_preferred_then_downgrades_then_upgrades() {
-        let qs = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        fn qs<'a>(items: &[&'a str]) -> Vec<&'a str> {
+            items.to_vec()
+        }
 
         let all = qs(&["128k", "320k", "flac", "flac24bit"]);
         assert_eq!(quality_order(&all, "128k"), qs(&["128k", "320k", "flac", "flac24bit"]));

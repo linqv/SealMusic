@@ -35,7 +35,7 @@ struct PlayerCore<F> {
     cfg: Config,
     state: PlaybackState,
     shared: SharedState,
-    tracks: Vec<Arc<Track>>,
+    tracks: Arc<[Arc<Track>]>,
     collections: Collections,
     queue: Queue,
     playlist_visible: bool,
@@ -123,7 +123,7 @@ fn run_worker(
         cfg,
         state,
         shared,
-        tracks: Vec::new(),
+        tracks: Arc::from([]),
         collections,
         queue: Queue::default(),
         playlist_visible: false,
@@ -143,6 +143,7 @@ fn run_worker(
         pending_local_details: None,
     };
     core.collection_event();
+    core.likes_event();
     core.request_scan(core.cfg.song_dir.clone(), true);
     #[cfg(target_os = "linux")]
     core.script_event();
@@ -168,7 +169,7 @@ fn run_worker(
     #[cfg(target_os = "linux")]
     {
         core.cancel_load();
-        core.online.active_stream.take();
+        core.online.drop_active_stream();
     }
     // A quit during initialization must keep the saved track and position.
     if core.initial_playback.is_none() || core.state.track.is_some() {
@@ -282,7 +283,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.state.can_play =
             !self.player.empty() || self.queue.step(None, true, LoopMode::None).is_some();
         let snapshot = Arc::new(self.state.clone());
-        *self.shared.write().unwrap() = (*snapshot).clone();
+        *self.shared.write().unwrap() = Arc::clone(&snapshot);
         (self.publish)(Event::State(snapshot, self.pending_seek.take()));
         self.publish_playlist();
     }
@@ -300,36 +301,55 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 crate::library::TrackOrigin::Local(path) => path.is_file(),
                 #[cfg(target_os = "linux")]
                 crate::library::TrackOrigin::Online(reference) => {
-                    !reference.qualities(self.cfg.lx_script.as_ref()).is_empty()
+                    reference.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
                 }
             });
             self.queue.rebuild(
-                &tracks,
+                tracks,
                 self.state.shuffle,
                 self.state.track.as_ref().map(|t| &t.id),
             );
             return;
         }
         #[cfg(target_os = "linux")]
-        let tracks = {
-            let mut tracks = self.tracks.clone();
-            tracks.extend(
-                self.online
-                    .tracks
-                    .iter()
-                    .filter(|t| {
-                        let crate::library::TrackOrigin::Online(r) = &t.origin else {
-                            return false;
-                        };
-                        !r.qualities(self.cfg.lx_script.as_ref()).is_empty()
-                    })
-                    .cloned(),
-            );
-            tracks
-        };
+        {
+            let mut online_playable = self.online.tracks.iter().filter(|t| {
+                let crate::library::TrackOrigin::Online(r) = &t.origin else {
+                    return false;
+                };
+                r.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
+            });
+            if let Some(first_online) = online_playable.next() {
+                let mut tracks =
+                    Vec::with_capacity(self.tracks.len() + 1 + online_playable.size_hint().0);
+                tracks.extend(self.tracks.iter().cloned());
+                tracks.push(first_online.clone());
+                tracks.extend(online_playable.cloned());
+                self.queue.rebuild(
+                    tracks,
+                    self.state.shuffle,
+                    self.state.track.as_ref().map(|t| &t.id),
+                );
+            } else if self.state.shuffle {
+                self.queue.rebuild(
+                    self.tracks.to_vec(),
+                    true,
+                    self.state.track.as_ref().map(|t| &t.id),
+                );
+            } else {
+                self.queue.rebuild_shared(Arc::clone(&self.tracks));
+            }
+        }
         #[cfg(not(target_os = "linux"))]
-        let tracks = &self.tracks;
-        self.queue.rebuild(&tracks, self.state.shuffle, self.state.track.as_ref().map(|t| &t.id));
+        if self.state.shuffle {
+            self.queue.rebuild(
+                self.tracks.to_vec(),
+                true,
+                self.state.track.as_ref().map(|t| &t.id),
+            );
+        } else {
+            self.queue.rebuild_shared(Arc::clone(&self.tracks));
+        }
     }
     fn library_event(&mut self) {
         (self.publish)(Event::Library(
@@ -343,11 +363,11 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
     }
     fn results(&mut self) {
-        (self.publish)(Event::Results(scan::search(&self.query, &self.tracks)));
+        (self.publish)(Event::Results(scan::search(&self.query, &self.tracks).into()));
     }
     fn clear_current_track(&mut self) {
         #[cfg(target_os = "linux")]
-        self.online.active_stream.take();
+        self.online.drop_active_stream();
         self.state.deferred = false;
         self.clear_sink();
         self.state.track = None;
@@ -403,7 +423,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     ) -> Result<(), String> {
         scan::sort(&mut tracks, self.cfg.sort_key, self.cfg.sort_ascending);
         self.cfg.song_dir = dir;
-        self.tracks = tracks;
+        self.tracks = tracks.into();
+        self.collections.deduplicate_local(&self.tracks);
+        if self.collections.get(self.cfg.selected_collection).is_some_and(|c| !c.tracks.is_empty())
+        {
+            self.collection_event();
+        }
         self.rebuild_order();
         self.library_event();
         #[cfg(target_os = "linux")]
@@ -699,7 +724,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.playback_gen = self.playback_gen.wrapping_add(1);
         let clock = Arc::new(AudioClock::new(Duration::ZERO));
         #[cfg(target_os = "linux")]
-        self.online.active_stream.take();
+        self.online.drop_active_stream();
         self.player.prepare(source, clock.clone(), self.state.volume);
         if !position.is_zero() {
             let position = if duration.is_zero() {
@@ -816,7 +841,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         #[cfg(target_os = "linux")]
         {
             self.cancel_load();
-            self.online.active_stream.take();
+            self.online.drop_active_stream();
         }
         self.state.deferred = false;
         self.clear_sink();
@@ -1038,7 +1063,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             Cmd::Sort(key, asc) => {
                 self.cfg.sort_key = key;
                 self.cfg.sort_ascending = asc;
-                scan::sort(&mut self.tracks, key, asc);
+                scan::sort(Arc::make_mut(&mut self.tracks), key, asc);
                 if !self.state.shuffle {
                     self.rebuild_order();
                 }
@@ -1198,7 +1223,7 @@ mod tests {
                 cfg: Config::default(),
                 state: PlaybackState::default(),
                 shared: SharedState::default(),
-                tracks: tracks.clone(),
+                tracks: tracks.clone().into(),
                 collections: Collections::default(),
                 queue: Queue::default(),
                 playlist_visible: false,
@@ -1254,7 +1279,7 @@ mod tests {
     fn startup_scan_preserves_play_intent_and_ignores_superseded_results() {
         let mut h = TestHarness::new(2);
         let dir = h.temp_dir.clone().unwrap();
-        h.core.tracks.clear();
+        h.core.tracks = Arc::from([]);
         h.core.rebuild_order();
         h.core.initial_playback = Some(Status::Paused);
 
@@ -1318,7 +1343,7 @@ mod tests {
         h.core.handle(Cmd::SetPlaylistVisible(true)).unwrap();
         assert!(matches!(
             h.events.lock().unwrap().last(),
-            Some(Event::Playlist(tracks)) if tracks == &h.tracks
+            Some(Event::Playlist(tracks)) if tracks.as_ref() == h.tracks.as_slice()
         ));
 
         h.events.lock().unwrap().clear();
@@ -1329,8 +1354,33 @@ mod tests {
         h.core.handle(Cmd::SetPlaylistVisible(true)).unwrap();
         assert!(matches!(
             h.events.lock().unwrap().last(),
-            Some(Event::Playlist(tracks)) if tracks == &h.tracks
+            Some(Event::Playlist(tracks)) if tracks.as_ref() == h.tracks.as_slice()
         ));
+    }
+
+    #[test]
+    fn library_projection_shares_storage_and_only_likes_edits_publish_likes() {
+        let mut h = TestHarness::new(2);
+        h.core.library_event();
+        assert!(
+            matches!(h.events.lock().unwrap().last(), Some(Event::Library(_, _, _, tracks)) if Arc::ptr_eq(tracks, &h.core.tracks))
+        );
+        let id = h.tracks[0].id.clone();
+        h.core.handle(Cmd::CreateCollection("list".into())).unwrap();
+        h.core.handle(Cmd::AddToCollection(1, id.clone())).unwrap();
+        assert!(!h.events.lock().unwrap().iter().any(|e| matches!(e, Event::Likes(_))));
+        h.events.lock().unwrap().clear();
+        h.core.handle(Cmd::AddToCollection(0, id.clone())).unwrap();
+        h.core.handle(Cmd::AddToCollection(0, id.clone())).unwrap();
+        let events = h.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Likes(ids) if ids == std::slice::from_ref(&id)))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|e| matches!(e, Event::Collections(..))));
     }
 
     #[test]
@@ -1353,7 +1403,7 @@ mod tests {
         h.core.handle(Cmd::SetPlaylistVisible(true)).unwrap();
         assert!(matches!(
             h.events.lock().unwrap().last(),
-            Some(Event::Playlist(tracks)) if tracks == &expected
+            Some(Event::Playlist(tracks)) if tracks.as_ref() == expected.as_slice()
         ));
         h.core.handle(Cmd::PlayPlaylistTrack(middle.clone())).unwrap();
         assert_eq!(h.core.state.track.as_ref().unwrap().id, first);

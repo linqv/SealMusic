@@ -18,8 +18,9 @@ use crate::{
     slint_types::OnlineIssue,
 };
 
-pub(super) const MAX_SESSION_TRACKS: usize = 512;
-const MAX_SESSION_METADATA_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_SESSION_TRACKS: usize = 128;
+const MAX_SESSION_METADATA_BYTES: usize = 1024 * 1024;
+const RUNTIME_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum Completion {
     Search(u64, Result<online::SearchPage, ()>),
@@ -29,6 +30,7 @@ pub enum Completion {
     ImportDrained(u64),
     Prepared(u64, online::Result<online::PreparedAudio>),
     TransferEnded(u64),
+    IdleTimeout(u64),
 }
 
 struct Job {
@@ -70,7 +72,7 @@ pub struct CatalogView {
     pub failed: bool,
     pub has_next: bool,
     pub partial_failure: bool,
-    pub rows: Vec<Arc<Track>>,
+    pub rows: Arc<[Arc<Track>]>,
 }
 
 pub(super) struct Online {
@@ -86,6 +88,7 @@ pub(super) struct Online {
     pending: Option<Pending>,
     pub active_stream: Option<(u64, online::Stream)>,
     pub tracks: VecDeque<Arc<Track>>,
+    idle_timer: Option<Job>,
     // Keep last so every Job and Stream drops (setting cancelled and waking
     // Condvars) before Runtime::drop waits on blocking tasks.
     runtime: Option<Runtime>,
@@ -95,6 +98,7 @@ impl Online {
     pub fn new(tx: Weak<mpsc::Sender<Request>>) -> Self {
         Self {
             runtime: None,
+            idle_timer: None,
             tx,
             seq: 0,
             search: None,
@@ -111,13 +115,55 @@ impl Online {
     }
 
     fn runtime(&mut self) -> &Runtime {
+        self.idle_timer.take();
         self.runtime.get_or_insert_with(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
+                .max_blocking_threads(4)
+                .thread_keep_alive(Duration::from_secs(3))
+                .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()
                 .expect("LX runtime")
         })
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.search.is_none()
+            && self.import.is_none()
+            && self.import_drain.is_none()
+            && self.details.is_none()
+            && self.pending.is_none()
+            && self.active_stream.is_none()
+    }
+
+    pub fn schedule_idle_reclaim(&mut self) {
+        if !self.is_idle() || self.runtime.is_none() || self.idle_timer.is_some() {
+            return;
+        }
+        if self.tx.strong_count() == 0 {
+            return;
+        }
+        self.seq += 1;
+        let id = self.seq;
+        let tx = self.tx.clone();
+        let Some(rt) = self.runtime.as_ref() else {
+            return;
+        };
+        let handle = rt.spawn(async move {
+            tokio::time::sleep(RUNTIME_IDLE_TIMEOUT).await;
+            Completion::IdleTimeout(id).send(tx);
+        });
+        self.idle_timer = Some(Job {
+            id,
+            handle,
+        });
+    }
+
+    pub fn drop_active_stream(&mut self) {
+        if self.active_stream.take().is_some() {
+            self.schedule_idle_reclaim();
+        }
     }
 
     fn alert_handler(&self, id: u64) -> lx_probe::AlertHandler {
@@ -126,7 +172,9 @@ impl Online {
     }
 
     pub fn cancel_details(&mut self) {
-        self.details.take();
+        if self.details.take().is_some() {
+            self.schedule_idle_reclaim();
+        }
     }
     #[cfg(test)]
     pub fn details_id(&self) -> Option<u64> {
@@ -164,7 +212,7 @@ impl Online {
     }
     #[cfg(test)]
     pub(super) fn set_catalog_rows(&mut self, tracks: Vec<Arc<Track>>) {
-        self.catalog.rows = tracks;
+        self.catalog.rows = tracks.into();
     }
     pub fn nav_context(&self, next: bool) -> (Option<&Arc<Track>>, usize) {
         let Some(p) = &self.pending else {
@@ -198,11 +246,20 @@ impl Online {
         let TrackOrigin::Online(reference) = &track.origin else {
             return 0;
         };
-        reference.metadata_bytes()
-            + track.id.0.capacity()
-            + track.title.capacity()
-            + track.artist.capacity()
-            + track.album.capacity()
+        let mut bytes = reference.metadata_bytes();
+        // Account for any field mutated independently of OnlineTrackFields (e.g. in tests).
+        if let Ok(origin_track) = reference.track() {
+            for (cur, orig) in [
+                (&track.title, &origin_track.title),
+                (&track.artist, &origin_track.artist),
+                (&track.album, &origin_track.album),
+            ] {
+                if cur.len() > 23 && !std::ptr::eq(cur.as_ptr(), orig.as_ptr()) {
+                    bytes += cur.len();
+                }
+            }
+        }
+        bytes
     }
 
     fn upsert(&mut self, track: Arc<Track>) -> Vec<TrackId> {
@@ -253,6 +310,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
 
     pub(super) fn cancel_load(&mut self) {
         if self.online.pending.take().is_some() {
+            self.online.schedule_idle_reclaim();
             (self.publish)(Event::Loading(String::new(), false));
         }
     }
@@ -373,6 +431,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             }
             self.script_changed();
         }
+        self.online.schedule_idle_reclaim();
     }
 
     fn script_changed(&mut self) {
@@ -384,6 +443,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.rebuild_order();
         self.script_event();
         self.results();
+        self.online.schedule_idle_reclaim();
     }
 
     pub(super) fn enhance_details(
@@ -392,15 +452,21 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         need_cover: bool,
         need_lyrics: bool,
     ) {
-        self.online.details.take();
+        let had_details = self.online.details.take().is_some();
         match &track.origin {
             TrackOrigin::Local(_) => {
                 let Some(script) = self.cfg.lx_script.as_ref() else {
+                    if had_details {
+                        self.online.schedule_idle_reclaim();
+                    }
                     return;
                 };
                 let want_lyrics = need_lyrics && script.supports_local("lyric");
                 let want_cover = need_cover && script.supports_local("pic");
                 if !want_lyrics && !want_cover {
+                    if had_details {
+                        self.online.schedule_idle_reclaim();
+                    }
                     return;
                 }
                 self.online.seq += 1;
@@ -420,6 +486,9 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             }
             TrackOrigin::Online(reference) => {
                 if self.state.deferred || (!need_lyrics && !need_cover) {
+                    if had_details {
+                        self.online.schedule_idle_reclaim();
+                    }
                     return;
                 }
                 self.online.seq += 1;
@@ -466,17 +535,23 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
 
     pub(super) fn cancel_catalog(&mut self) {
-        self.online.search.take();
+        let had_search = self.online.search.take().is_some();
         if self.online.catalog.page != 0 {
             self.online.catalog = CatalogView::default();
             (self.publish)(Event::Catalog(self.online.catalog.clone()));
         }
+        if had_search {
+            self.online.schedule_idle_reclaim();
+        }
     }
 
     pub(super) fn abort_catalog_search(&mut self) {
-        if self.online.search.take().is_some() && self.online.catalog.page != 0 {
-            self.online.catalog = CatalogView::default();
-            (self.publish)(Event::Catalog(self.online.catalog.clone()));
+        if self.online.search.take().is_some() {
+            if self.online.catalog.page != 0 {
+                self.online.catalog = CatalogView::default();
+                (self.publish)(Event::Catalog(self.online.catalog.clone()));
+            }
+            self.online.schedule_idle_reclaim();
         }
     }
 
@@ -538,12 +613,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             .lx_script
             .as_ref()
             .filter(|s| s.enabled)
-            .ok_or((OnlineIssue::NoScript, track.title.clone()))?;
+            .ok_or((OnlineIssue::NoScript, track.title.to_string()))?;
         let (track, action, label, remaining_qualities) = match &track.origin {
             TrackOrigin::Local(_) if script.supports_local("musicUrl") => (
                 track.clone(),
                 online::local_action(&track, "musicUrl"),
-                track.title.clone(),
+                track.title.to_string(),
                 VecDeque::new(),
             ),
             TrackOrigin::Online(reference) => {
@@ -551,7 +626,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     reference.ordered_qualities(Some(script), &self.cfg.online_quality),
                 );
                 let Some(quality) = candidates.pop_front() else {
-                    return Err((OnlineIssue::NoQuality, track.title.clone()));
+                    return Err((OnlineIssue::NoQuality, track.title.to_string()));
                 };
                 let mut chosen = reference.clone();
                 chosen.quality = quality;
@@ -560,7 +635,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 let label = format!("{} · {}", track.title, chosen.quality);
                 (track, action, label, candidates)
             }
-            _ => return Err((OnlineIssue::NoQuality, track.title.clone())),
+            _ => return Err((OnlineIssue::NoQuality, track.title.to_string())),
         };
         (self.publish)(Event::Loading(label.clone(), status != Status::Playing));
         let script = script.clone();
@@ -615,7 +690,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 true
             }
             Err(err) => {
-                self.online.active_stream.take();
+                self.online.drop_active_stream();
                 self.clear_sink();
                 self.state.input_seekable = false;
                 self.online_failure(err);
@@ -626,6 +701,17 @@ impl<F: FnMut(Event)> PlayerCore<F> {
 
     pub(super) fn complete_online(&mut self, done: Completion) {
         match done {
+            Completion::IdleTimeout(id)
+                if self.online.idle_timer.as_ref().is_some_and(|j| j.id == id) =>
+            {
+                self.online.idle_timer.take();
+                if self.online.is_idle() {
+                    self.online.runtime.take();
+                    online::drop_idle_clients();
+                    crate::trim_allocator();
+                }
+                return;
+            }
             Completion::TransferEnded(id)
                 if self.online.active_stream.as_ref().is_some_and(|(active, _)| *active == id) =>
             {
@@ -641,11 +727,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     Ok(page) => {
                         view.has_next = page.has_next;
                         view.partial_failure = page.partial_failure;
-                        view.rows = page.tracks;
+                        view.rows = page.tracks.into();
                     }
                     Err(()) => view.failed = true,
                 }
                 (self.publish)(Event::Catalog(self.online.catalog.clone()));
+                self.online.schedule_idle_reclaim();
                 return;
             }
             Completion::Alert(id, alert)
@@ -666,12 +753,14 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 if self.online.import_drain.as_ref().is_some_and(|j| j.id == id) =>
             {
                 self.online.import_drain.take();
+                self.online.schedule_idle_reclaim();
                 return;
             }
             Completion::Details(id, track_id, result)
                 if self.online.details.as_ref().is_some_and(|j| j.id == id) =>
             {
                 self.online.details.take();
+                self.online.schedule_idle_reclaim();
                 if let Some(details) = result {
                     if !self.merge_details(&track_id, details, true) {
                         return;
@@ -701,17 +790,20 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                         }
                         self.script_changed();
                         if let Some(alert) = self.online.import_alert.take() {
+                            drop(job);
                             self.show_update(alert);
                         } else {
                             self.online.import_drain = Some(job);
                         }
                     }
                     Err(err) => {
+                        drop(job);
                         self.online.import_alert = None;
                         self.script_event();
                         self.online_failure(err);
                     }
                 }
+                self.online.schedule_idle_reclaim();
             }
             Completion::Prepared(id, result)
                 if self.online.pending.as_ref().is_some_and(|p| p.job.id == id) =>
@@ -730,6 +822,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 {
                     (self.publish)(Event::Loading(String::new(), false));
                     self.stop_if_drained();
+                    self.online.schedule_idle_reclaim();
                     self.broadcast();
                     return;
                 }
@@ -822,6 +915,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                         self.online_failure(err);
                     }
                 }
+                self.online.schedule_idle_reclaim();
             }
             _ => return,
         }
@@ -867,8 +961,8 @@ mod tests {
         for index in 0..3 {
             let mut track = reference.track().unwrap();
             let data = Arc::get_mut(&mut track).unwrap();
-            data.id.0 = index.to_string();
-            data.album = "x".repeat(MAX_SESSION_METADATA_BYTES / 3);
+            data.id = TrackId(index.to_string().into());
+            data.album = "x".repeat(MAX_SESSION_METADATA_BYTES / 3).into();
             let evicted = online.upsert(track);
             if index == 2 {
                 assert_eq!(evicted, vec![TrackId("0".into())]);

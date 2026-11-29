@@ -147,7 +147,7 @@ pub async fn fetch_details(
     need_lyrics: bool,
 ) -> Option<TrackDetails> {
     let client = super::api_client()?;
-    fetch_details_parts(client, &Endpoints::production(), reference, need_cover, need_lyrics).await
+    fetch_details_parts(&client, &Endpoints::production(), reference, need_cover, need_lyrics).await
 }
 
 #[cfg(test)]
@@ -918,7 +918,7 @@ fn parse_timed_words(
     (open, close): (char, char),
     origin_ms: u64,
     normalize: fn(&str) -> String,
-) -> (String, Vec<LyricWord>) {
+) -> (slint::SharedString, Vec<LyricWord>) {
     let mut plain = String::with_capacity(body.len());
     let mut words = Vec::new();
     let mut cur_timing: Option<(u64, u64)> = None;
@@ -946,7 +946,7 @@ fn parse_timed_words(
                         words.push(LyricWord {
                             time: (origin_ms.saturating_add(w_off)) as f32 / 1000.0,
                             duration: w_dur as f32 / 1000.0,
-                            text: decoded,
+                            text: slint::SharedString::from(decoded.as_str()),
                         });
                     }
                 } else {
@@ -974,12 +974,13 @@ fn parse_timed_words(
             words.push(LyricWord {
                 time: (origin_ms.saturating_add(w_off)) as f32 / 1000.0,
                 duration: w_dur as f32 / 1000.0,
-                text: decoded,
+                text: slint::SharedString::from(decoded.as_str()),
             });
         }
     }
+    words.shrink_to_fit();
     let cleaned = normalize(plain.trim());
-    (cleaned.trim().to_owned(), words)
+    (slint::SharedString::from(cleaned.trim()), words)
 }
 
 fn decode_kg_krc_content(content_b64: &str) -> Vec<LyricLine> {
@@ -1067,7 +1068,7 @@ fn parse_kg_krc_text(raw: &str) -> Vec<LyricLine> {
                 trans_lines.push(LyricLine {
                     time: start_secs,
                     duration: dur_secs,
-                    text: trimmed.to_owned(),
+                    text: slint::SharedString::from(trimmed),
                     words: Vec::new(),
                 });
             }
@@ -1420,7 +1421,7 @@ fn align_translation_to_yrc(primary_ms: &[u64], trans_lrc: &str) -> Vec<LyricLin
                 aligned.push(LyricLine {
                     time: t2 as f32 / 1000.0,
                     duration: 100.0,
-                    text: words.to_owned(),
+                    text: slint::SharedString::from(words),
                     words: Vec::new(),
                 });
                 break;

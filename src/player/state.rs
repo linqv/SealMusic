@@ -157,21 +157,22 @@ impl PlaybackState {
     }
 }
 
-pub type SharedState = Arc<RwLock<PlaybackState>>;
+pub type SharedState = Arc<RwLock<Arc<PlaybackState>>>;
 
 pub enum PlaybackEvent {
     State(Arc<PlaybackState>, Option<Duration>),
-    Playlist(Vec<Arc<Track>>),
+    Playlist(Arc<[Arc<Track>]>),
     Details {
         details: TrackDetails,
         lyrics: Option<Arc<[crate::library::lyrics::LyricLine]>>,
         position: Duration,
         cover_changed: bool,
     },
-    Library(PathBuf, SortKey, bool, Vec<Arc<Track>>),
-    Collections(usize, Vec<String>, Vec<Arc<Track>>, Vec<TrackId>),
+    Library(PathBuf, SortKey, bool, Arc<[Arc<Track>]>),
+    Collections(usize, Vec<String>, Arc<[Arc<Track>]>),
+    Likes(Vec<TrackId>),
     CollectionSaveFailed,
-    Results(Vec<Arc<Track>>),
+    Results(Arc<[Arc<Track>]>),
     Error(String),
     #[cfg(target_os = "linux")]
     Catalog(super::online::CatalogView),
@@ -189,9 +190,8 @@ pub enum PlaybackEvent {
     Quit,
 }
 
-#[derive(Default)]
 pub struct Queue {
-    order: Vec<Arc<Track>>,
+    order: Arc<[Arc<Track>]>,
     index_by_id: HashMap<TrackId, usize>,
     empty_tracks: HashSet<TrackId>,
     back: VecDeque<TrackId>,
@@ -199,21 +199,49 @@ pub struct Queue {
     playlist_projected: bool,
 }
 
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            order: Arc::from([]),
+            index_by_id: HashMap::new(),
+            empty_tracks: HashSet::new(),
+            back: VecDeque::new(),
+            forward: VecDeque::new(),
+            playlist_projected: false,
+        }
+    }
+}
+
 impl Queue {
-    pub fn rebuild(&mut self, tracks: &[Arc<Track>], shuffle: bool, current: Option<&TrackId>) {
+    pub fn rebuild_shared(&mut self, tracks: Arc<[Arc<Track>]>) {
         self.invalidate_playlist();
-        self.order = tracks.to_vec();
+        self.order = tracks;
+        self.reindex();
+    }
+
+    pub fn rebuild(
+        &mut self,
+        mut tracks: Vec<Arc<Track>>,
+        shuffle: bool,
+        current: Option<&TrackId>,
+    ) {
+        self.invalidate_playlist();
         if shuffle {
-            self.order.shuffle(&mut rand::rng());
-            if let Some(index) = self.order.iter().position(|t| Some(&t.id) == current) {
-                self.order.swap(0, index);
+            tracks.shuffle(&mut rand::rng());
+            if let Some(index) = tracks.iter().position(|t| Some(&t.id) == current) {
+                tracks.swap(0, index);
             }
         }
+        self.order = tracks.into();
         self.reindex();
     }
     fn reindex(&mut self) {
         self.index_by_id.clear();
-        self.index_by_id.reserve(self.order.len());
+        if self.index_by_id.capacity() > self.order.len().saturating_mul(4).max(64) {
+            self.index_by_id.shrink_to(self.order.len());
+        } else {
+            self.index_by_id.reserve(self.order.len());
+        }
         for (idx, track) in self.order.iter().enumerate() {
             self.index_by_id.insert(track.id.clone(), idx);
         }
@@ -226,7 +254,12 @@ impl Queue {
         if ids.is_empty() {
             return;
         }
-        self.order.retain(|track| !ids.contains(&track.id));
+        if !self.order.iter().any(|track| ids.contains(&track.id)) {
+            return;
+        }
+        let filtered: Vec<_> =
+            self.order.iter().filter(|track| !ids.contains(&track.id)).cloned().collect();
+        self.order = filtered.into();
         self.invalidate_playlist();
         self.reindex();
     }
@@ -234,10 +267,12 @@ impl Queue {
     pub fn upsert(&mut self, track: Arc<Track>) {
         self.invalidate_playlist();
         if let Some(&i) = self.index_by_id.get(&track.id) {
-            self.order[i] = track;
+            Arc::make_mut(&mut self.order)[i] = track;
         } else {
-            self.index_by_id.insert(track.id.clone(), self.order.len());
-            self.order.push(track);
+            let mut next = self.order.to_vec();
+            self.index_by_id.insert(track.id.clone(), next.len());
+            next.push(track);
+            self.order = next.into();
         }
     }
     pub fn get(&self, id: &TrackId) -> Option<Arc<Track>> {
@@ -253,14 +288,17 @@ impl Queue {
 
     pub fn reset_empty_tracks(&mut self) {
         self.empty_tracks.clear();
+        if self.empty_tracks.capacity() > 64 {
+            self.empty_tracks.shrink_to_fit();
+        }
     }
 
     pub fn invalidate_playlist(&mut self) {
         self.playlist_projected = false;
     }
 
-    pub fn playlist_if_changed(&mut self) -> Option<Vec<Arc<Track>>> {
-        (!std::mem::replace(&mut self.playlist_projected, true)).then(|| self.order.clone())
+    pub fn playlist_if_changed(&mut self) -> Option<Arc<[Arc<Track>]>> {
+        (!std::mem::replace(&mut self.playlist_projected, true)).then(|| Arc::clone(&self.order))
     }
 
     pub fn step(
@@ -363,7 +401,7 @@ mod tests {
             TrackId(s.into()),
             TrackOrigin::Local(s.into()),
             s.into(),
-            String::new(),
+            slint::SharedString::new(),
             Duration::from_secs(2),
         ))
     }
@@ -371,10 +409,10 @@ mod tests {
     fn forward_history_consumes_the_current_track_after_pruning() {
         let (a, b, c) = (track("a"), track("b"), track("c"));
         let mut queue = Queue::default();
-        queue.rebuild(&[a.clone(), b.clone(), c.clone()], false, None);
+        queue.rebuild(vec![a.clone(), b.clone(), c.clone()], false, None);
         queue.record(Some(a.clone()), &b.id, Some(false));
         queue.record(Some(b), &a.id, Some(false));
-        queue.rebuild(&[a.clone(), c.clone()], false, Some(&a.id));
+        queue.rebuild(vec![a.clone(), c.clone()], false, Some(&a.id));
 
         let (next, from_history) = queue.step_skip(Some(&a.id), true, LoopMode::Playlist, 0);
         assert_eq!(next.unwrap().id, a.id);
@@ -388,13 +426,13 @@ mod tests {
     fn history_survives_reorder_and_drops_removed_tracks() {
         let (a, b, c) = (track("a"), track("b"), track("c"));
         let mut q = Queue::default();
-        q.rebuild(&[a.clone(), b.clone(), c.clone()], false, None);
+        q.rebuild(vec![a.clone(), b.clone(), c.clone()], false, None);
         q.record(Some(a.clone()), &c.id, None);
-        q.rebuild(&[c.clone(), b.clone(), a.clone()], false, Some(&c.id));
+        q.rebuild(vec![c.clone(), b.clone(), a.clone()], false, Some(&c.id));
         assert_eq!(q.step(Some(&c.id), false, LoopMode::None), Some(a.clone()));
         q.record(Some(c.clone()), &a.id, Some(false));
         assert_eq!(q.step(Some(&a.id), true, LoopMode::None), Some(c));
-        q.rebuild(std::slice::from_ref(&a), false, Some(&a.id));
+        q.rebuild(vec![a.clone()], false, Some(&a.id));
         assert!(q.step(Some(&a.id), true, LoopMode::None).is_none());
         assert_eq!(q.step(Some(&a.id), true, LoopMode::Playlist), Some(a));
     }
@@ -402,15 +440,18 @@ mod tests {
     fn playlist_projects_full_order_independently_of_navigation() {
         let (a, b, c) = (track("a"), track("b"), track("c"));
         let mut q = Queue::default();
-        q.rebuild(&[a.clone(), b.clone(), c.clone()], false, Some(&b.id));
-        assert_eq!(q.playlist_if_changed(), Some(vec![a.clone(), b.clone(), c.clone()]));
+        q.rebuild(vec![a.clone(), b.clone(), c.clone()], false, Some(&b.id));
+        assert_eq!(
+            q.playlist_if_changed().as_deref(),
+            Some(&[a.clone(), b.clone(), c.clone()][..])
+        );
 
         q.record(Some(a.clone()), &c.id, None);
         q.record(Some(c.clone()), &a.id, Some(false));
         assert_eq!(q.playlist_if_changed(), None);
 
-        q.rebuild(&[c.clone(), a.clone()], false, Some(&a.id));
-        assert_eq!(q.playlist_if_changed(), Some(vec![c, a]));
+        q.rebuild(vec![c.clone(), a.clone()], false, Some(&a.id));
+        assert_eq!(q.playlist_if_changed().as_deref(), Some(&[c, a][..]));
     }
     #[test]
     fn seek_rejects_stale_track_and_stopped_state() {
@@ -430,15 +471,16 @@ mod tests {
     fn shuffle_rebuild_keeps_current_track_at_front() {
         let tracks: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(track).collect();
         let mut q = Queue::default();
-        q.rebuild(&tracks, true, Some(&tracks[3].id));
-        assert_eq!(q.order.len(), tracks.len());
-        assert_eq!(q.order[0].id, tracks[3].id);
+        let current = tracks[3].clone();
+        q.rebuild(tracks, true, Some(&current.id));
+        assert_eq!(q.order.len(), 5);
+        assert_eq!(q.order[0].id, current.id);
     }
     #[test]
     fn step_skip_and_record_navigation_advance_past_pending_history_entries() {
         let (a, b, c, d) = (track("a"), track("b"), track("c"), track("d"));
         let mut q = Queue::default();
-        q.rebuild(&[a.clone(), b.clone(), c.clone(), d.clone()], false, None);
+        q.rebuild(vec![a.clone(), b.clone(), c.clone(), d.clone()], false, None);
         // Play a -> b -> d, so back = [a, b], current = d.
         q.record(Some(a.clone()), &b.id, None);
         q.record(Some(b.clone()), &d.id, None);
@@ -460,7 +502,7 @@ mod tests {
     fn record_navigation_updates_source_when_old_is_missing_or_removed() {
         let (a, b, c, gone) = (track("a"), track("b"), track("c"), track("gone"));
         let mut q = Queue::default();
-        q.rebuild(&[a.clone(), b.clone(), c.clone()], false, None);
+        q.rebuild(vec![a.clone(), b.clone(), c.clone()], false, None);
         q.record(Some(a.clone()), &b.id, None);
         q.record(Some(b.clone()), &c.id, None);
 

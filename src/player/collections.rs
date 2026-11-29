@@ -1,7 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{Event, PlayerCore, Queue, Status};
-use crate::library::{Track, TrackId, collections::Collection, scan};
+use crate::library::{
+    Track, TrackId,
+    collections::{Collection, MemberEdit},
+    scan,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum QueueSource {
@@ -16,7 +20,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         (self.publish)(Event::Collections(
             selected,
             self.collections.custom.iter().map(|list| list.name.clone()).collect(),
-            tracks,
+            tracks.into(),
+        ));
+    }
+
+    pub(super) fn likes_event(&mut self) {
+        (self.publish)(Event::Likes(
             self.collections.likes.tracks.iter().map(|track| track.id.clone()).collect(),
         ));
     }
@@ -83,27 +92,29 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         let Some(list) = self.collections.get(index) else {
             return;
         };
-        let mut tracks = list.tracks.clone();
-        if let Some(position) = tracks.iter().position(|t| &t.id == id) {
-            if add {
-                return;
+        let edit = match (add, list.tracks.iter().position(|t| &t.id == id)) {
+            (false, Some(at)) => MemberEdit::Remove(at),
+            (true, None) => {
+                let Some(track) = self.find_collectible(id) else {
+                    return;
+                };
+                MemberEdit::Insert(list.tracks.len(), track)
             }
-            tracks.remove(position);
-        } else if add && let Some(track) = self.find_collectible(id) {
-            tracks.push(track);
-        } else {
-            return;
-        }
-        let old = std::mem::replace(&mut self.collections.get_mut(index).unwrap().tracks, tracks);
-        if !self.collections.save() {
-            self.collections.get_mut(index).unwrap().tracks = old;
+            _ => return,
+        };
+        if !self.collections.edit_member(index, edit) {
             (self.publish)(Event::CollectionSaveFailed);
             return;
         }
         if self.cfg.playing_collection == Some(index) {
             self.rebuild_order();
         }
-        self.collection_event();
+        if index == self.cfg.selected_collection {
+            self.collection_event();
+        }
+        if index == 0 {
+            self.likes_event();
+        }
     }
 
     pub(super) fn switch_queue(&mut self, source: QueueSource) -> bool {

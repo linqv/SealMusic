@@ -55,7 +55,7 @@ fn push_json_string(out: &mut String, s: &str) {
 fn encode_synced_lyrics(
     track_id: &library::TrackId,
     lines: &[library::lyrics::LyricLine],
-) -> Option<Arc<str>> {
+) -> Option<String> {
     if track_id.0.is_empty() || lines.is_empty() {
         return None;
     }
@@ -138,7 +138,8 @@ fn encode_synced_lyrics(
         return None;
     }
     json.push_str("]}");
-    Some(Arc::from(json))
+    json.shrink_to_fit();
+    Some(json)
 }
 
 fn cover_cache_dir() -> PathBuf {
@@ -150,12 +151,25 @@ fn cover_cache_dir() -> PathBuf {
         .join("sealmusic/art")
 }
 
-fn cache_cover(cover: &CoverSource) -> std::io::Result<tempfile::NamedTempFile> {
+pub fn sweep_stale_covers() {
+    let dir = cover_cache_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn cache_cover(cover: &CoverSource) -> std::io::Result<tempfile::TempPath> {
     let dir = cover_cache_dir();
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::Builder::new().suffix(cover.extension).tempfile_in(dir)?;
     file.write_all(&cover.bytes)?;
-    Ok(file)
+    file.flush()?;
+    Ok(file.into_temp_path())
 }
 
 fn same_opt_arc<T: ?Sized + PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
@@ -179,14 +193,16 @@ fn lyrics_changed(old: &PlaybackState, new: &PlaybackState) -> bool {
 
 #[derive(Default)]
 struct CachedMetadata {
-    state: PlaybackState,
-    cover_file: Option<tempfile::NamedTempFile>,
-    synced_lyrics: Option<Arc<str>>,
+    state: Arc<PlaybackState>,
+    cover_file: Option<tempfile::TempPath>,
     value: Metadata,
 }
 
 impl CachedMetadata {
-    fn project(&mut self, state: PlaybackState) -> Metadata {
+    fn project(&mut self, state: Arc<PlaybackState>) -> Metadata {
+        if Arc::ptr_eq(&self.state, &state) {
+            return self.value.clone();
+        }
         if metadata_changed(&self.state, &state) {
             let track_changed = self.state.track.as_ref().map(|track| &track.id)
                 != state.track.as_ref().map(|track| &track.id);
@@ -195,22 +211,27 @@ impl CachedMetadata {
                     cache_cover(source).inspect_err(|err| log::warn!("Cover cache: {err}")).ok()
                 });
             }
-            let url = self
-                .cover_file
-                .as_ref()
-                .and_then(|file| url::Url::from_file_path(file.path()).ok());
-            if track_changed || lyrics_changed(&self.state, &state) {
-                self.synced_lyrics = state
+            let url =
+                self.cover_file.as_deref().and_then(|path| url::Url::from_file_path(path).ok());
+            let synced_lyrics = if track_changed || lyrics_changed(&self.state, &state) {
+                state
                     .track
                     .as_ref()
-                    .and_then(|track| encode_synced_lyrics(&track.id, &state.lyrics));
-            }
+                    .and_then(|track| encode_synced_lyrics(&track.id, &state.lyrics))
+            } else {
+                self.value
+                    .get::<mpris_server::zbus::zvariant::Str<'_>>(SYNCED_LYRICS_KEY)
+                    .and_then(std::result::Result::ok)
+                    .map(|s| s.as_str().to_owned())
+            };
             self.value = build_metadata(
                 state.track.as_deref(),
                 state.duration,
-                url.as_ref().map(url::Url::as_str),
-                self.synced_lyrics.as_deref(),
+                url.map(url::Url::into),
+                synced_lyrics,
             );
+            self.state = state;
+        } else {
             self.state = state;
         }
         self.value.clone()
@@ -240,7 +261,8 @@ impl Desktop {
         // Serialize getter and signal projection before taking the latest snapshot.
         // An older signal must never replace a file the getter just handed out.
         let mut cache = self.metadata_cache.lock().unwrap();
-        cache.project(self.read(Clone::clone))
+        let snapshot = Arc::clone(&self.state.read().unwrap());
+        cache.project(snapshot)
     }
 }
 
@@ -264,27 +286,27 @@ fn looping(m: LoopMode) -> LoopStatus {
 fn build_metadata(
     track: Option<&Track>,
     duration: Duration,
-    art_url: Option<&str>,
-    synced_lyrics: Option<&str>,
+    art_url: Option<String>,
+    synced_lyrics: Option<String>,
 ) -> Metadata {
     let Some(t) = track else {
         return Metadata::default();
     };
-    let Ok(id) = TrackId::try_from(t.id.0.as_str()) else {
+    let Ok(id) = TrackId::try_from(t.id.as_str()) else {
         return Metadata::default();
     };
-    let mut m = Metadata::builder().trackid(id).title(t.title.clone()).artist([t.artist.clone()]);
+    let mut m = Metadata::builder().trackid(id).title(t.title.as_str()).artist([t.artist.as_str()]);
     if !t.album.is_empty() {
-        m = m.album(t.album.clone());
+        m = m.album(t.album.as_str());
     }
     if !duration.is_zero() {
         m = m.length(time(duration));
     }
     if let Some(url) = art_url {
-        m = m.art_url(url.to_owned());
+        m = m.art_url(url);
     }
     if let Some(lyrics) = synced_lyrics {
-        m = m.other(SYNCED_LYRICS_KEY, lyrics.to_owned());
+        m = m.other(SYNCED_LYRICS_KEY, lyrics);
     }
     m.build()
 }
@@ -351,7 +373,7 @@ impl PlayerInterface for Desktop {
     async fn set_position(&self, id: TrackId, pos: Time) -> fdo::Result<()> {
         if let Ok(us) = u64::try_from(pos.as_micros()) {
             self.send(Cmd::SeekTo(
-                Some(library::TrackId(id.to_string())),
+                Some(library::TrackId(id.as_str().into())),
                 Duration::from_micros(us),
             ))
             .await?;
@@ -554,7 +576,7 @@ mod tests {
         use crate::library::lyrics::LyricLine;
 
         let track_id = library::TrackId("/dev/sealmusic/track/local_abcd".into());
-        assert!(encode_synced_lyrics(&library::TrackId(String::new()), &[]).is_none());
+        assert!(encode_synced_lyrics(&library::TrackId("".into()), &[]).is_none());
         assert!(encode_synced_lyrics(&track_id, &[]).is_none());
 
         let lines = vec![
@@ -610,7 +632,7 @@ mod tests {
 
         let encoded = encode_synced_lyrics(&track_id, &lines).unwrap();
         assert_eq!(
-            encoded.as_ref(),
+            encoded.as_str(),
             "{\"version\":1,\"trackId\":\"/dev/sealmusic/track/local_abcd\",\"lines\":[\
              {\"time\":1000,\"text\":\"きらきらひかる\",\"translation\":\"闪闪发光 / Extra note\"},\
              {\"time\":2500,\"text\":\"Quote \\\"a\\\"\\\\b\\t\\n\\u0007\",\"translation\":\"\"}]}"
@@ -622,7 +644,7 @@ mod tests {
         use crate::library::lyrics::LyricLine;
 
         let track_id = library::TrackId("/dev/sealmusic/track/local_budget".into());
-        let long_text = "x".repeat(4096);
+        let long_text: slint::SharedString = "x".repeat(4096).into();
         let lines: Vec<_> = (0..120)
             .map(|i| LyricLine {
                 time: i as f32,
@@ -641,7 +663,7 @@ mod tests {
     }
 
     fn metadata(state: &PlaybackState) -> Metadata {
-        CachedMetadata::default().project(state.clone())
+        CachedMetadata::default().project(Arc::new(state.clone()))
     }
 
     fn test_changes(old: &PlaybackState, new: &PlaybackState) -> Vec<Property> {
@@ -681,9 +703,9 @@ mod tests {
             ..Default::default()
         };
         let mut projector = CachedMetadata::default();
-        let meta = projector.project(state);
-        assert_eq!(meta.trackid().unwrap().as_str(), track.id.0);
-        assert_eq!(TrackId::try_from(track.id.0.as_str()).unwrap().to_string(), track.id.0);
+        let meta = projector.project(Arc::new(state));
+        assert_eq!(meta.trackid().unwrap().as_str(), track.id.as_str());
+        assert_eq!(TrackId::try_from(track.id.as_str()).unwrap().as_str(), track.id.as_str());
         assert_eq!(meta.length().unwrap().as_micros(), 125_000_000);
         assert_eq!(meta.title(), Some("Sample Title"));
         assert_eq!(meta.artist(), Some(vec!["Sample Artist".into()]));
@@ -692,7 +714,7 @@ mod tests {
         assert!(path.exists());
         let raw_lyrics =
             meta.get::<mpris_server::zbus::zvariant::Str<'_>>(SYNCED_LYRICS_KEY).unwrap().unwrap();
-        assert_eq!(raw_lyrics.as_str(), synced_lyrics.unwrap().as_ref());
+        assert_eq!(raw_lyrics.as_str(), synced_lyrics.as_deref().unwrap());
 
         let online_ref = sample_online_ref();
         let online_track = online_ref.track().unwrap();
@@ -807,7 +829,7 @@ mod tests {
     #[test]
     fn cache_cover_writes_png_and_cleans_up_on_drop() {
         let temp = cache_cover(&sample_cover()).unwrap();
-        let path = temp.path().to_path_buf();
+        let path = temp.to_path_buf();
         assert!(path.exists());
         let decoded = image::open(&path).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (2, 3));

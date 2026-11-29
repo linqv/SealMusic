@@ -33,17 +33,21 @@ impl Format {
 }
 
 #[derive(Default)]
-pub(super) struct Playback(Option<TrackAudio>);
+pub(super) struct Playback {
+    current: Option<TrackAudio>,
+    worker: Option<WorkerHandle>,
+}
 
 struct TrackAudio {
     decoder: Arc<Mutex<Decoder>>,
-    worker: thread::Thread,
     pcm: Arc<Pcm>,
+    ring_ready: bool,
+    worker: Option<thread::Thread>,
 }
 
 struct Decoder {
     source: Box<dyn Source + Send>,
-    samples: Producer<f32>,
+    samples: Option<Producer<f32>>,
 }
 
 struct Pcm {
@@ -59,11 +63,100 @@ struct Pcm {
 }
 
 struct Buffer {
-    samples: Consumer<f32>,
+    samples: Option<Consumer<f32>>,
     had_samples: bool,
     attachment: u64,
     start: Duration,
     frames: u64,
+}
+
+struct DecodeJob {
+    decoder: Arc<Mutex<Decoder>>,
+    pcm: Arc<Pcm>,
+}
+
+struct WorkerShared {
+    job: Mutex<Option<DecodeJob>>,
+    idle: AtomicBool,
+    shutdown: AtomicBool,
+}
+
+struct WorkerHandle {
+    shared: Arc<WorkerShared>,
+    thread: thread::Thread,
+}
+
+const DECODER_STACK_BYTES: usize = 512 * 1024;
+
+impl WorkerHandle {
+    fn spawn(initial: DecodeJob) -> Self {
+        let shared = Arc::new(WorkerShared {
+            job: Mutex::new(Some(initial)),
+            idle: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+        });
+        let runner = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("audio-dec".into())
+            .stack_size(DECODER_STACK_BYTES)
+            .spawn(move || decode_loop(&runner))
+            .expect("audio decoder thread");
+        Self {
+            shared,
+            thread: handle.thread().clone(),
+        }
+    }
+
+    fn assign(&self, job: DecodeJob) -> bool {
+        if !self.shared.idle.load(Ordering::Acquire) {
+            return false;
+        }
+        *self.shared.job.lock().unwrap() = Some(job);
+        self.thread.unpark();
+        true
+    }
+
+    fn stop(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        *self.shared.job.lock().unwrap() = None;
+        self.thread.unpark();
+    }
+}
+
+fn decode_loop(shared: &WorkerShared) {
+    let mut scratch = Vec::new();
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let current = shared.job.lock().unwrap().clone();
+        let Some(job) = current else {
+            shared.idle.store(true, Ordering::Release);
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            if shared.job.lock().unwrap().is_none() {
+                thread::park();
+            }
+            shared.idle.store(false, Ordering::Release);
+            continue;
+        };
+        shared.idle.store(false, Ordering::Release);
+        job.pcm.decode(&job.decoder, &mut scratch, shared);
+        let mut slot = shared.job.lock().unwrap();
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(&cur.pcm, &job.pcm)) {
+            *slot = None;
+        }
+        if scratch.capacity() > 16_384 {
+            scratch = Vec::new();
+        }
+    }
+}
+
+impl Clone for DecodeJob {
+    fn clone(&self) -> Self {
+        Self {
+            decoder: Arc::clone(&self.decoder),
+            pcm: Arc::clone(&self.pcm),
+        }
+    }
 }
 
 impl Pcm {
@@ -72,30 +165,39 @@ impl Pcm {
             + Duration::from_secs_f64(buffer.frames as f64 / f64::from(self.format.rate.get()))
     }
 
-    fn decode(&self, decoder: Arc<Mutex<Decoder>>) {
+    fn decode(&self, decoder: &Mutex<Decoder>, samples: &mut Vec<f32>, worker: &WorkerShared) {
         let channels = usize::from(self.format.channels.get());
-        let mut samples = Vec::with_capacity(self.block);
-        while !self.cancelled.load(Ordering::Acquire) {
-            let mut decoder = decoder.lock().unwrap();
+        samples.reserve(self.block.saturating_sub(samples.capacity()));
+        while !self.cancelled.load(Ordering::Acquire) && !worker.shutdown.load(Ordering::Acquire) {
+            let mut guard = decoder.lock().unwrap();
+            let slots = guard.samples.as_ref().map_or(0, Producer::slots);
             if !self.active.load(Ordering::Acquire)
                 || self.eof.load(Ordering::Acquire)
-                || decoder.samples.slots() < self.block
+                || slots < self.block
             {
-                drop(decoder);
+                drop(guard);
+                worker.idle.store(true, Ordering::Release);
+                if self.cancelled.load(Ordering::Acquire) || worker.shutdown.load(Ordering::Acquire)
+                {
+                    break;
+                }
                 // A wake arriving before park is kept as a token.
                 thread::park();
+                worker.idle.store(false, Ordering::Release);
                 continue;
             }
 
             // Only the decoder and seek share this lock. The audio callback reads the ring directly.
             samples.clear();
-            samples.extend(decoder.source.by_ref().take(self.block));
+            samples.extend(guard.source.by_ref().take(self.block));
             if self.cancelled.load(Ordering::Acquire) {
                 break;
             }
             // Preserve complete interleaved frames, including at the end of a malformed input.
             let len = samples.len() / channels * channels;
-            decoder.samples.push_entire_slice(&samples[..len]).unwrap();
+            if let Some(ring) = guard.samples.as_mut() {
+                ring.push_entire_slice(&samples[..len]).unwrap();
+            }
             if samples.len() < self.block {
                 self.eof.store(true, Ordering::Release);
             }
@@ -116,10 +218,10 @@ impl Playback {
             rate: source.sample_rate(),
         };
         let block = format.block_samples();
-        let (producer, consumer) = RingBuffer::new(block * 20);
+        // Defer PCM ring buffer allocation and worker wakeup until playback actually attaches.
         let decoder = Arc::new(Mutex::new(Decoder {
             source: Box::new(UniformSourceIterator::new(source, format.channels, format.rate)),
-            samples: producer,
+            samples: None,
         }));
         let pcm = Arc::new(Pcm {
             format,
@@ -127,7 +229,7 @@ impl Playback {
             clock,
             volume: AtomicU32::new(volume.to_bits()),
             buffer: Mutex::new(Buffer {
-                samples: consumer,
+                samples: None,
                 had_samples: false,
                 attachment: 0,
                 start: Duration::ZERO,
@@ -138,44 +240,61 @@ impl Playback {
             eof: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         });
-        let reader = decoder.clone();
-        let writer = pcm.clone();
-        let worker = thread::spawn(move || writer.decode(reader)).thread().clone();
-        self.0 = Some(TrackAudio {
+        self.current = Some(TrackAudio {
             decoder,
-            worker,
             pcm,
+            ring_ready: false,
+            worker: None,
         });
     }
 
     pub(super) fn format(&self) -> Option<Format> {
-        self.0.as_ref().map(|audio| audio.pcm.format)
+        self.current.as_ref().map(|audio| audio.pcm.format)
     }
 
     pub(super) fn empty(&self) -> bool {
-        self.0.as_ref().is_none_or(|audio| audio.pcm.ended.load(Ordering::Acquire))
+        self.current.as_ref().is_none_or(|audio| audio.pcm.ended.load(Ordering::Acquire))
     }
 
     pub(super) fn attach(
-        &self,
+        &mut self,
         generation: u64,
         tx: Weak<mpsc::Sender<Request>>,
         drain: Duration,
     ) -> impl Source + Send + 'static {
-        let audio = self.0.as_ref().unwrap();
+        let audio = self.current.as_mut().unwrap();
+        if !audio.ring_ready {
+            let (producer, consumer) = RingBuffer::new(audio.pcm.block * 20);
+            audio.decoder.lock().unwrap().samples = Some(producer);
+            audio.pcm.buffer.lock().unwrap().samples = Some(consumer);
+            audio.ring_ready = true;
+            let job = DecodeJob {
+                decoder: Arc::clone(&audio.decoder),
+                pcm: Arc::clone(&audio.pcm),
+            };
+            let reused = self.worker.as_ref().is_some_and(|w| w.assign(job.clone()));
+            if !reused {
+                if let Some(old) = self.worker.take() {
+                    old.stop();
+                }
+                self.worker = Some(WorkerHandle::spawn(job));
+            }
+            audio.worker = self.worker.as_ref().map(|w| w.thread.clone());
+        }
         let pcm = audio.pcm.clone();
+        let worker = audio.worker.as_ref().unwrap().clone();
         let attachment = {
             let mut buffer = pcm.buffer.lock().unwrap();
             buffer.attachment = buffer.attachment.wrapping_add(1);
             pcm.active.store(true, Ordering::Release);
             buffer.attachment
         };
-        audio.worker.unpark();
+        worker.unpark();
         PcmSource {
             frame: vec![0.0; usize::from(pcm.format.channels.get())],
             channel: usize::from(pcm.format.channels.get()),
             pcm,
-            worker: audio.worker.clone(),
+            worker,
             attachment,
             generation,
             tx,
@@ -187,7 +306,7 @@ impl Playback {
     }
 
     pub(super) fn pause(&self) {
-        if let Some(audio) = &self.0 {
+        if let Some(audio) = &self.current {
             let buffer = audio.pcm.buffer.lock().unwrap();
             audio.pcm.active.store(false, Ordering::Release);
             audio.pcm.clock.store(audio.pcm.position(&buffer));
@@ -195,33 +314,39 @@ impl Playback {
     }
 
     pub(super) fn clear(&mut self) {
-        if let Some(audio) = self.0.take() {
+        if let Some(audio) = self.current.take() {
             audio.pcm.cancelled.store(true, Ordering::Release);
-            audio.worker.unpark();
+            if let Some(worker) = audio.worker {
+                worker.unpark();
+            }
         }
     }
 
     pub(super) fn try_seek(&self, position: Duration) -> Result<(), SeekError> {
-        if let Some(audio) = &self.0 {
+        if let Some(audio) = &self.current {
             let mut decoder = audio.decoder.lock().unwrap();
             decoder.source.try_seek(position)?;
             let mut buffer = audio.pcm.buffer.lock().unwrap();
             buffer.attachment = buffer.attachment.wrapping_add(1);
-            let available = buffer.samples.slots();
-            buffer.samples.read_chunk(available).unwrap().commit_all();
+            if let Some(samples) = buffer.samples.as_mut() {
+                let available = samples.slots();
+                samples.read_chunk(available).unwrap().commit_all();
+            }
             buffer.start = position;
             buffer.frames = 0;
             audio.pcm.eof.store(false, Ordering::Release);
             audio.pcm.ended.store(false, Ordering::Release);
             buffer.had_samples |= !position.is_zero();
             audio.pcm.clock.store(position);
-            audio.worker.unpark();
+            if let Some(worker) = &audio.worker {
+                worker.unpark();
+            }
         }
         Ok(())
     }
 
     pub(super) fn set_volume(&self, volume: f32) {
-        if let Some(audio) = &self.0 {
+        if let Some(audio) = &self.current {
             audio.pcm.volume.store(volume.to_bits(), Ordering::Relaxed);
         }
     }
@@ -230,6 +355,9 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         self.clear();
+        if let Some(worker) = self.worker.take() {
+            worker.stop();
+        }
     }
 }
 
@@ -266,8 +394,14 @@ impl Iterator for PcmSource {
                 }
                 // EOF is published after the last block. Read it before checking for samples.
                 let eof = self.pcm.eof.load(Ordering::Acquire);
-                self.primed = self.primed || eof || buffer.samples.slots() >= self.pcm.block * 3;
-                if self.primed && buffer.samples.pop_entire_slice(&mut self.frame).is_ok() {
+                let slots = buffer.samples.as_ref().map_or(0, Consumer::slots);
+                self.primed = self.primed || eof || slots >= self.pcm.block * 3;
+                if self.primed
+                    && buffer
+                        .samples
+                        .as_mut()
+                        .is_some_and(|ring| ring.pop_entire_slice(&mut self.frame).is_ok())
+                {
                     buffer.frames += 1;
                     buffer.had_samples = true;
                     let interval = u64::from(self.pcm.format.rate.get()).div_ceil(50);
@@ -380,9 +514,9 @@ mod tests {
             1.0,
         );
         let mut output = playback.attach(1, Weak::new(), Duration::ZERO);
-        let audio = playback.0.as_ref().unwrap();
+        let audio = playback.current.as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while audio.pcm.buffer.lock().unwrap().samples.slots() < 2_000 {
+        while audio.pcm.buffer.lock().unwrap().samples.as_ref().map_or(0, Consumer::slots) < 2_000 {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }

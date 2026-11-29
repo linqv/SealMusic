@@ -91,16 +91,19 @@ impl Default for Config {
 impl Config {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let table: toml::Table = toml::from_str(text)?;
-        let mut cfg: Self = table.clone().try_into()?;
-        if let Some(mode) = table.get("play_mode").and_then(|v| v.as_str()) {
-            if !table.contains_key("loop_mode") {
+        let legacy_mode = table.get("play_mode").and_then(|v| v.as_str()).map(str::to_owned);
+        let has_loop_mode = table.contains_key("loop_mode");
+        let has_shuffle = table.contains_key("shuffle");
+        let mut cfg: Self = table.try_into()?;
+        if let Some(mode) = legacy_mode.as_deref() {
+            if !has_loop_mode {
                 cfg.loop_mode = if mode == "Recursive" {
                     LoopMode::Track
                 } else {
                     LoopMode::Playlist
                 };
             }
-            if !table.contains_key("shuffle") {
+            if !has_shuffle {
                 cfg.shuffle = mode == "Random";
             }
         }

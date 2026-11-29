@@ -155,7 +155,7 @@ impl Session {
         Self::initialize_with_client(script, worker_arg, client, Box::new(|_| {})).await
     }
 
-    async fn initialize_with_client(
+    pub async fn initialize_with_client(
         script: String,
         worker_arg: &str,
         client: Client,

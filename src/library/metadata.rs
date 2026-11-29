@@ -6,7 +6,7 @@ use image::{DynamicImage, GenericImageView, RgbaImage};
 use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, PixelFormat};
 use lofty::{
     config::ParseOptions,
-    error::LoftyError,
+    error::FileParseError,
     file::{AudioFile, TaggedFileExt},
     picture::PictureType,
     probe::Probe,
@@ -29,21 +29,31 @@ const PALETTE_COVER_DIMENSION: u32 = 384;
 const PALETTE_QUALITY: u8 = 5;
 const MAX_RAW_COVER_BYTES: usize = 512 * 1024;
 
-pub fn read_meta_info(path: &Path) -> Result<Track, LoftyError> {
+pub fn read_meta_info(path: &Path) -> Result<Track, FileParseError> {
     let tagged = Probe::open(path)?.options(ParseOptions::new().read_cover_art(false)).read()?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let title = tag
         .and_then(Accessor::title)
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        .map(|s| slint::SharedString::from(s.as_ref()))
+        .unwrap_or_else(|| {
+            slint::SharedString::from(
+                path.file_stem().unwrap_or_default().to_string_lossy().as_ref(),
+            )
+        });
+    let artist = tag
+        .and_then(Accessor::artist)
+        .map(|s| slint::SharedString::from(s.as_ref()))
+        .unwrap_or_else(|| slint::SharedString::from("unknown"));
     let mut track = Track::new(
         TrackId::local(path),
         TrackOrigin::Local(path.to_owned()),
         title,
-        tag.and_then(Accessor::artist).map(|s| s.into_owned()).unwrap_or_else(|| "unknown".into()),
+        artist,
         tagged.properties().duration(),
     );
-    track.album = tag.and_then(Accessor::album).map(|s| s.into_owned()).unwrap_or_default();
+    if let Some(album) = tag.and_then(Accessor::album).filter(|s| !s.is_empty()) {
+        track.album = slint::SharedString::from(album.as_ref());
+    }
     Ok(track)
 }
 
@@ -86,6 +96,19 @@ impl From<RgbaImage> for CoverImage {
 }
 
 impl CoverImage {
+    pub fn into_slint_image(self, max_dim: Option<u32>) -> slint::Image {
+        let (w, h) = (self.pixels.width(), self.pixels.height());
+        if let Some(limit) = max_dim
+            && w.max(h) > limit
+            && let Some(view) =
+                image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, self.pixels.as_bytes())
+        {
+            let small = image::imageops::thumbnail(&view, limit, limit);
+            return slint::Image::from_rgba8(Self::from(small).pixels);
+        }
+        slint::Image::from_rgba8(self.pixels)
+    }
+
     #[cfg(test)]
     pub fn dimensions(&self) -> (u32, u32) {
         (self.pixels.width(), self.pixels.height())
@@ -218,37 +241,66 @@ pub(crate) fn extract_palette(img: &DynamicImage) -> Option<CoverPalette> {
     } else {
         (color_thief::ColorFormat::Rgb, 3)
     };
-    // Match the scaled Pixbuf byte layout that Amberol passes to color-thief.
+    // Match the scaled Pixbuf byte layout that Amberol passes to color-thief,
+    // but materialize only the 1-in-PALETTE_QUALITY sampled pixels instead of a full 384x384 buffer.
     let row_bytes = width as usize * channels;
     let stride = row_bytes.next_multiple_of(4);
+    let total_bytes = stride * (height as usize - 1) + row_bytes;
+    let total_pixels = total_bytes / channels;
+    let step = usize::from(PALETTE_QUALITY);
     let x_samples: Vec<_> = nearest_samples(source_width, width).collect();
-    let mut pixels = vec![0; stride * (height as usize - 1) + row_bytes];
-    let mut has_color = false;
-    for (y, row) in nearest_samples(source_height, height).zip(pixels.chunks_mut(stride)) {
-        for (&x, sample) in x_samples.iter().zip(row[..row_bytes].chunks_exact_mut(channels)) {
-            let pixel = img.get_pixel(x, y).0;
-            has_color = has_color || is_palette_sample(pixel[0], pixel[1], pixel[2], pixel[3]);
-            sample.copy_from_slice(&pixel[..channels]);
+    let y_samples: Vec<_> = nearest_samples(source_height, height).collect();
+    let mut sampled = Vec::with_capacity((total_pixels / step + 1) * channels);
+    let mut has_sample = false;
+
+    for sample_idx in (0..total_pixels).step_by(step) {
+        let base = sample_idx * channels;
+        let row = base / stride;
+        let col_byte = base % stride;
+        let mut px = [0u8; 4];
+        if col_byte + channels <= row_bytes && col_byte.is_multiple_of(channels) {
+            let p = img.get_pixel(x_samples[col_byte / channels], y_samples[row]).0;
+            px[..channels].copy_from_slice(&p[..channels]);
+            has_sample = has_sample
+                || is_palette_sample(
+                    p[0],
+                    p[1],
+                    p[2],
+                    if channels == 4 {
+                        p[3]
+                    } else {
+                        255
+                    },
+                );
+        } else {
+            for (c, slot) in px[..channels].iter_mut().enumerate() {
+                let pos = base + c;
+                let r = pos / stride;
+                let cb = pos % stride;
+                if cb < row_bytes {
+                    let p = img.get_pixel(x_samples[cb / channels], y_samples[r]).0;
+                    *slot = p[cb % channels];
+                    has_sample = has_sample
+                        || is_palette_sample(
+                            p[0],
+                            p[1],
+                            p[2],
+                            if channels == 4 {
+                                p[3]
+                            } else {
+                                255
+                            },
+                        );
+                }
+            }
         }
+        sampled.extend_from_slice(&px[..channels]);
     }
 
-    // Padding must not create a palette for white artwork. The quantizer can also
-    // return synthetic white when none of its sampled pixels pass the filter.
-    let has_sample = has_color
-        && pixels.chunks_exact(channels).step_by(channels * usize::from(PALETTE_QUALITY)).any(
-            |pixel| {
-                is_palette_sample(
-                    pixel[0],
-                    pixel[1],
-                    pixel[2],
-                    pixel.get(3).copied().unwrap_or(255),
-                )
-            },
-        );
     if !has_sample {
         return None;
     }
-    let palette = color_thief::get_palette(&pixels, format, PALETTE_QUALITY, 4).ok()?;
+    let palette = color_thief::get_palette(&sampled, format, 1, 4).ok()?;
     let mut colors = [[0u8; 3]; MAX_PALETTE_COLORS];
     let mut len = 0usize;
     for c in palette.into_iter().take(MAX_PALETTE_COLORS) {

@@ -7,32 +7,32 @@ const SAME_TIMESTAMP_EPSILON: f32 = 0.005;
 pub struct LyricWord {
     pub time: f32,
     pub duration: f32,
-    pub text: String,
+    pub text: slint::SharedString,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LyricLine {
     pub time: f32,
     pub duration: f32,
-    pub text: String,
+    pub text: slint::SharedString,
     pub words: Vec<LyricWord>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct DisplayWord {
+pub struct DisplayWord<'a> {
     pub time: f32,
     pub duration: f32,
-    pub text: String,
+    pub text: &'a str,
     pub space_after: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct DisplayLyricLine {
+pub struct DisplayLyricLine<'a> {
     pub time: f32,
     pub end_time: f32,
-    pub text: String,
+    pub text: &'a str,
     pub translation: String,
-    pub words: Vec<DisplayWord>,
+    pub words: Vec<DisplayWord<'a>>,
 }
 
 pub fn read_lyrics(path: &Path, embedded: Option<&str>) -> Vec<LyricLine> {
@@ -55,7 +55,7 @@ fn parse_stamp_seconds(stamp: &str) -> Option<f32> {
 
 /// Parses enhanced LRC inline word timestamps (`<mm:ss.xx>word`), returning the
 /// clean joined text and any extracted word spans (durations finalized later).
-fn parse_inline_words(raw: &str, line_time: f32) -> (String, Vec<LyricWord>) {
+fn parse_inline_words(raw: &str, line_time: f32) -> (slint::SharedString, Vec<LyricWord>) {
     if !raw.contains('<') {
         return (raw.trim().into(), Vec::new());
     }
@@ -86,8 +86,9 @@ fn parse_inline_words(raw: &str, line_time: f32) -> (String, Vec<LyricWord>) {
                 words.push(LyricWord {
                     time: start,
                     duration: (ts - start).max(0.0),
-                    text: std::mem::take(&mut cur_text),
+                    text: slint::SharedString::from(cur_text.as_str()),
                 });
+                cur_text.clear();
             }
             found_tag = true;
             cur_start = Some(ts);
@@ -116,17 +117,19 @@ fn parse_inline_words(raw: &str, line_time: f32) -> (String, Vec<LyricWord>) {
         words.push(LyricWord {
             time: start,
             duration: 0.0,
-            text: cur_text,
+            text: slint::SharedString::from(cur_text.as_str()),
         });
     }
+    words.shrink_to_fit();
 
     (plain.trim().into(), words)
 }
 
 pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
+    let mut times = Vec::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
-        let mut times = Vec::new();
+        times.clear();
         let mut rest = line.trim();
         while let Some((stamp, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
             let Some(secs) = parse_stamp_seconds(stamp) else {
@@ -135,42 +138,33 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
             times.push(secs);
             rest = tail;
         }
-        if times.is_empty() {
+        let Some((&first_time, repeats)) = times.split_first() else {
             continue;
-        }
+        };
         let trimmed = rest.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let first_time = times[0];
         let (clean, base_words) = parse_inline_words(trimmed, first_time);
         if clean.is_empty() {
             continue;
         }
-        let multi = times.len() > 1;
-        lines.extend(times.into_iter().map(|time| {
-            let words = if base_words.is_empty() {
-                Vec::new()
-            } else if multi {
-                let shift = time - first_time;
-                base_words
-                    .iter()
-                    .map(|w| LyricWord {
-                        time: (w.time + shift).max(0.0),
-                        duration: w.duration,
-                        text: w.text.clone(),
-                    })
-                    .collect()
-            } else {
-                base_words.clone()
-            };
-            LyricLine {
-                time,
-                duration: LAST_LINE_SENTINEL_DURATION,
-                text: clean.clone(),
-                words,
+        let first_index = lines.len();
+        lines.push(LyricLine {
+            time: first_time,
+            duration: LAST_LINE_SENTINEL_DURATION,
+            text: clean,
+            words: base_words,
+        });
+        for &time in repeats {
+            let mut repeated = lines[first_index].clone();
+            repeated.time = time;
+            let shift = time - first_time;
+            for word in &mut repeated.words {
+                word.time = (word.time + shift).max(0.0);
             }
-        }));
+            lines.push(repeated);
+        }
     }
     lines.sort_by(|a, b| a.time.total_cmp(&b.time));
     for i in 1..lines.len() {
@@ -263,7 +257,7 @@ fn effective_sweep_duration(text: &str, raw_duration: f32) -> f32 {
     (raw_duration * 0.94).max(0.25)
 }
 
-fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord> {
+fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord<'_>> {
     let mut out: Vec<DisplayWord> = Vec::new();
     for word in words {
         let has_leading = word.text.chars().next().is_some_and(char::is_whitespace);
@@ -281,7 +275,7 @@ fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord> {
         out.push(DisplayWord {
             time: word.time,
             duration: word.duration.max(0.05),
-            text: trimmed.to_owned(),
+            text: trimmed,
             space_after: has_trailing,
         });
     }
@@ -294,7 +288,7 @@ fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord> {
 /// Groups consecutive lines that share a timestamp into primary + translation
 /// pairs and keeps explicit word-level sweep timings intact while leaving plain
 /// line-synced LRC unsplit.
-pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<DisplayLyricLine> {
+pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<DisplayLyricLine<'_>> {
     struct RawGroup<'a> {
         time: f32,
         explicit_end: Option<f32>,
@@ -345,9 +339,9 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
     }
 
     let mut result = Vec::with_capacity(groups.len());
-    for i in 0..groups.len() {
-        let g = &groups[i];
-        let next_start = groups.get(i + 1).map(|next| next.time);
+    let mut groups = groups.into_iter().peekable();
+    while let Some(g) = groups.next() {
+        let next_start = groups.peek().map(|next| next.time);
         let gap = match next_start {
             Some(next) if next > g.time => next - g.time,
             _ if track_duration > g.time => track_duration - g.time,
@@ -368,8 +362,8 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
         result.push(DisplayLyricLine {
             time: g.time,
             end_time: end_time.max(g.time + 0.1),
-            text: g.text.to_owned(),
-            translation: g.translation.clone(),
+            text: g.text,
+            translation: g.translation,
             words,
         });
     }
@@ -425,6 +419,20 @@ mod tests {
     }
 
     #[test]
+    fn repeated_stamps_shift_words_relative_to_the_first_stamp() {
+        let lines = parse_lyrics("[00:05][00:09][00:01]<00:05.25>one <00:05.75>two");
+        assert_eq!(lines.len(), 3);
+        for (line, time) in lines.iter().zip([1., 5., 9.]) {
+            assert_eq!(line.time, time);
+            assert_eq!(line.text, "one two");
+            assert_eq!(line.words.len(), 2);
+            assert_eq!(line.words[0].time, time + 0.25);
+            assert_eq!(line.words[0].duration, 0.5);
+            assert_eq!(line.words[1].time, time + 0.75);
+        }
+    }
+
+    #[test]
     fn groups_bilingual_lines_without_splitting_plain_lrc_and_keeps_timed_words() {
         let lines = parse_lyrics(
             "[00:01.54]夢ならば\n\
@@ -440,8 +448,7 @@ mod tests {
         assert!(display[0].words.is_empty());
 
         assert_eq!(display[1].text, "was heißt Wirklichkeit?");
-        let tokens: Vec<_> =
-            display[1].words.iter().map(|w| (w.text.as_str(), w.space_after)).collect();
+        let tokens: Vec<_> = display[1].words.iter().map(|w| (w.text, w.space_after)).collect();
         assert_eq!(tokens, vec![("was", true), ("heißt", true), ("Wirklichkeit?", false)]);
         for pair in display[1].words.windows(2) {
             assert!(pair[1].time >= pair[0].time);

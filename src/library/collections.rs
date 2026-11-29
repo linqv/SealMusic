@@ -23,7 +23,34 @@ pub struct Collections {
     load_failed: bool,
 }
 
+/// One reversible edit; rollback keeps the original order without copying the list.
+pub(crate) enum MemberEdit {
+    Insert(usize, Arc<Track>),
+    Remove(usize),
+}
+
+impl MemberEdit {
+    fn apply(self, tracks: &mut Vec<Arc<Track>>) -> Self {
+        match self {
+            Self::Insert(at, track) => {
+                tracks.insert(at, track);
+                Self::Remove(at)
+            }
+            Self::Remove(at) => Self::Insert(at, tracks.remove(at)),
+        }
+    }
+}
+
 impl Collections {
+    pub(crate) fn edit_member(&mut self, index: usize, edit: MemberEdit) -> bool {
+        let undo = edit.apply(&mut self.get_mut(index).unwrap().tracks);
+        if self.save() {
+            return true;
+        }
+        undo.apply(&mut self.get_mut(index).unwrap().tracks);
+        false
+    }
+
     pub fn load() -> Self {
         let path = config_path().with_file_name("collections.toml");
         let loaded = match std::fs::read_to_string(&path) {
@@ -70,10 +97,27 @@ impl Collections {
             self.custom.get_mut(index - 1)
         }
     }
+
+    pub fn deduplicate_local(&mut self, library: &[Arc<Track>]) {
+        if library.is_empty() {
+            return;
+        }
+        let by_id: std::collections::HashMap<&super::TrackId, &Arc<Track>> =
+            library.iter().map(|track| (&track.id, track)).collect();
+        for list in std::iter::once(&mut self.likes).chain(&mut self.custom) {
+            for entry in &mut list.tracks {
+                if entry.local_path().is_some()
+                    && let Some(shared) = by_id.get(&entry.id)
+                {
+                    *entry = Arc::clone(shared);
+                }
+            }
+        }
+    }
 }
 
 mod saved_tracks {
-    use std::{ffi::OsString, time::Duration};
+    use std::{borrow::Cow, ffi::OsStr, time::Duration};
 
     use serde::{Deserializer, Serializer};
 
@@ -82,16 +126,16 @@ mod saved_tracks {
 
     #[derive(Deserialize, Serialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
-    enum SavedTrack {
+    enum SavedTrack<'a> {
         Local {
-            path: OsString,
-            title: String,
-            artist: String,
+            path: Cow<'a, OsStr>,
+            title: Cow<'a, str>,
+            artist: Cow<'a, str>,
             duration: Duration,
         },
         #[cfg(target_os = "linux")]
         Online {
-            reference: crate::online::OnlineTrack,
+            reference: Cow<'a, crate::online::OnlineTrack>,
         },
     }
 
@@ -101,14 +145,14 @@ mod saved_tracks {
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(tracks.iter().map(|track| match &track.origin {
             TrackOrigin::Local(path) => SavedTrack::Local {
-                path: path.as_os_str().to_owned(),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
+                path: Cow::Borrowed(path.as_os_str()),
+                title: Cow::Borrowed(&track.title),
+                artist: Cow::Borrowed(&track.artist),
                 duration: track.duration,
             },
             #[cfg(target_os = "linux")]
             TrackOrigin::Online(reference) => SavedTrack::Online {
-                reference: reference.clone(),
+                reference: Cow::Borrowed(reference),
             },
         }))
     }
@@ -126,12 +170,12 @@ mod saved_tracks {
                     artist,
                     duration,
                 } => {
-                    let path = PathBuf::from(path);
+                    let path = PathBuf::from(path.into_owned());
                     Some(Arc::new(Track::new(
                         TrackId::local(&path),
                         TrackOrigin::Local(path),
-                        title,
-                        artist,
+                        slint::SharedString::from(title.as_ref()),
+                        slint::SharedString::from(artist.as_ref()),
                         duration,
                     )))
                 }
@@ -151,6 +195,30 @@ mod tests {
 
     use super::*;
     use crate::library::{TrackId, TrackOrigin};
+
+    #[test]
+    fn failed_member_edits_restore_contents_and_order() {
+        let track = |name: &str| {
+            let path = PathBuf::from(name);
+            Arc::new(Track::new(
+                TrackId::local(&path),
+                TrackOrigin::Local(path),
+                name.into(),
+                slint::SharedString::new(),
+                Duration::ZERO,
+            ))
+        };
+        let original = vec![track("a"), track("b"), track("c")];
+        let mut collections = Collections {
+            load_failed: true,
+            ..Default::default()
+        };
+        collections.likes.tracks = original.clone();
+        assert!(!collections.edit_member(0, MemberEdit::Remove(1)));
+        assert_eq!(collections.likes.tracks, original);
+        assert!(!collections.edit_member(0, MemberEdit::Insert(3, track("d"))));
+        assert_eq!(collections.likes.tracks, original);
+    }
 
     #[test]
     fn collections_preserve_local_paths_and_online_references() {

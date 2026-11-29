@@ -107,7 +107,7 @@ pub async fn prepare(
     let response = {
         let session = script.session(alert).await?;
         fetch_response(
-            client,
+            &client,
             &context,
             SessionResolver {
                 session,

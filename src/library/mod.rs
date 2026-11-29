@@ -4,7 +4,6 @@ pub mod metadata;
 pub mod scan;
 
 use std::{
-    fmt::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,11 +20,16 @@ pub enum SortKey {
 
 /// Independent of queue order and of the lossy display spelling of an OS path.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct TrackId(pub String);
+pub struct TrackId(pub slint::SharedString);
 
 impl TrackId {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
     pub fn local(path: &Path) -> Self {
-        const PREFIX: &str = "/dev/sealmusic/track/local_";
+        const PREFIX: &[u8; 27] = b"/dev/sealmusic/track/local_";
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         const FNV_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
         const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -34,10 +38,14 @@ impl TrackId {
             hash ^= u128::from(byte);
             hash = hash.wrapping_mul(FNV_PRIME);
         }
-        let mut id = String::with_capacity(PREFIX.len() + 32);
-        id.push_str(PREFIX);
-        write!(id, "{hash:032x}").unwrap();
-        Self(id)
+        let mut buf = [0u8; PREFIX.len() + 32];
+        buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        for i in 0..32 {
+            let nibble = ((hash >> ((31 - i) * 4)) & 0xf) as usize;
+            buf[PREFIX.len() + i] = HEX[nibble];
+        }
+        let s = std::str::from_utf8(&buf).unwrap();
+        Self(slint::SharedString::from(s))
     }
 }
 
@@ -52,9 +60,9 @@ pub enum TrackOrigin {
 pub struct Track {
     pub id: TrackId,
     pub origin: TrackOrigin,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
+    pub title: slint::SharedString,
+    pub artist: slint::SharedString,
+    pub album: slint::SharedString,
     pub duration: Duration,
 }
 
@@ -62,8 +70,8 @@ impl Track {
     pub fn new(
         id: TrackId,
         origin: TrackOrigin,
-        title: String,
-        artist: String,
+        title: slint::SharedString,
+        artist: slint::SharedString,
         duration: Duration,
     ) -> Self {
         Self {
@@ -71,7 +79,7 @@ impl Track {
             origin,
             title,
             artist,
-            album: String::new(),
+            album: slint::SharedString::new(),
             duration,
         }
     }
