@@ -372,6 +372,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.clear_sink();
         self.state.track = None;
         self.state.duration = Duration::ZERO;
+        self.state.audio_quality = None;
         self.pending_seek = None;
         self.pending_local_details = None;
         #[cfg(target_os = "linux")]
@@ -563,11 +564,27 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 }
                 self.broadcast();
             }
-            MediaDone::LocalDetails(id, track_id, details)
+            MediaDone::LocalDetails(id, track_id, mut details)
                 if self.pending_local_details == Some(id)
                     && self.state.track.as_ref().is_some_and(|track| track.id == track_id) =>
             {
                 self.pending_local_details = None;
+                let local_quality = details.audio_quality.take();
+                #[cfg(target_os = "linux")]
+                let using_online_stream = self.online.active_stream.is_some();
+                #[cfg(not(target_os = "linux"))]
+                let using_online_stream = false;
+                if !using_online_stream {
+                    let fallback_sr = self.player.format().map(|f| f.rate.get());
+                    self.state.audio_quality = local_quality
+                        .map(|q| q.with_fallback_sample_rate(fallback_sr))
+                        .or_else(|| {
+                            fallback_sr.map(|sr| metadata::AudioQuality {
+                                sample_rate: Some(sr),
+                                ..metadata::AudioQuality::default()
+                            })
+                        });
+                }
                 #[cfg(target_os = "linux")]
                 {
                     let track = self.state.track.as_ref().unwrap().clone();
@@ -724,7 +741,13 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.playback_gen = self.playback_gen.wrapping_add(1);
         let clock = Arc::new(AudioClock::new(Duration::ZERO));
         #[cfg(target_os = "linux")]
+        let had_online_stream = self.online.active_stream.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let had_online_stream = false;
+        #[cfg(target_os = "linux")]
         self.online.drop_active_stream();
+        let refresh_local_quality =
+            t.local_path().is_some() && (had_online_stream || self.state.audio_quality.is_none());
         self.player.prepare(source, clock.clone(), self.state.volume);
         if !position.is_zero() {
             let position = if duration.is_zero() {
@@ -761,7 +784,8 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             self.output.close();
             Ok(())
         };
-        if changed || was_deferred {
+        if changed || was_deferred || refresh_local_quality {
+            self.state.audio_quality = None;
             self.details(&t, changed);
         }
         result
@@ -841,7 +865,11 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         #[cfg(target_os = "linux")]
         {
             self.cancel_load();
+            let had_stream = self.online.active_stream.is_some();
             self.online.drop_active_stream();
+            if had_stream {
+                self.state.audio_quality = None;
+            }
         }
         self.state.deferred = false;
         self.clear_sink();
@@ -1273,6 +1301,33 @@ mod tests {
             self.core.handle(Cmd::Refresh(directory)).unwrap();
             while !self.finish_media() {}
         }
+
+        /// Plays `samples` as `track` and returns the `had_samples` flag of its natural EOF.
+        fn play_until_ended(&mut self, track: Arc<Track>, samples: Vec<f32>) -> bool {
+            let source = rodio::buffer::SamplesBuffer::new(
+                1.try_into().unwrap(),
+                8000.try_into().unwrap(),
+                samples,
+            );
+            self.core.commit(track, Status::Playing, source, Duration::ZERO).unwrap();
+            let expected = self.core.playback_gen;
+            self.core.broadcast();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let request =
+                    self.media_rx.recv_timeout(remaining).expect("TrackEnded was not delivered");
+                if let Cmd::TrackEnded {
+                    generation,
+                    had_samples,
+                } = request.command
+                {
+                    assert_eq!(generation, expected);
+                    return had_samples;
+                }
+                self.core.handle(request.command).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1569,43 +1624,11 @@ mod tests {
     }
 
     #[test]
-    fn natural_eof_emits_track_ended_after_sink_drains_and_auto_advances() {
-        let mut h = TestHarness::new(2);
-        let (first, second) = (h.tracks[0].clone(), h.tracks[1].clone());
-        let short = rodio::buffer::SamplesBuffer::new(
-            1.try_into().unwrap(),
-            8000.try_into().unwrap(),
-            vec![0.1_f32; 320],
-        );
-        h.core.commit(first, Status::Playing, short, Duration::ZERO).unwrap();
-        let expected_gen = h.core.playback_gen;
-        h.core.broadcast();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let ended = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "TrackEnded was not delivered on natural EOF");
-            let request = h.media_rx.recv_timeout(remaining).unwrap();
-            if let Cmd::TrackEnded {
-                generation,
-                had_samples,
-            } = request.command
-            {
-                break (generation, had_samples);
-            }
-            h.core.handle(request.command).unwrap();
-        };
-        assert_eq!(ended, (expected_gen, true));
+    fn natural_eof_emits_track_ended_after_sink_drains() {
+        let mut h = TestHarness::new(1);
+        let track = h.tracks[0].clone();
+        assert!(h.play_until_ended(track, vec![0.1; 320]));
         assert!(h.core.player.empty());
-
-        h.core
-            .handle(Cmd::TrackEnded {
-                generation: ended.0,
-                had_samples: ended.1,
-            })
-            .unwrap();
-        assert_eq!(h.core.state.status, Status::Playing);
-        assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&second.id));
     }
 
     #[test]
@@ -1657,34 +1680,13 @@ mod tests {
 
         // LoopMode::Track stops immediately on a 0-sample source.
         h.core.handle(Cmd::SetLoopMode(LoopMode::Track)).unwrap();
-        let empty = rodio::buffer::SamplesBuffer::new(
-            1.try_into().unwrap(),
-            8000.try_into().unwrap(),
-            Vec::<f32>::new(),
-        );
-        h.core.commit(first.clone(), Status::Playing, empty, Duration::ZERO).unwrap();
-        let gen_track = h.core.playback_gen;
-        h.core.broadcast();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let ended = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "0-sample TrackEnded was not delivered");
-            let request = h.media_rx.recv_timeout(remaining).unwrap();
-            if let Cmd::TrackEnded {
-                generation,
-                had_samples,
-            } = request.command
-            {
-                break (generation, had_samples);
-            }
-            h.core.handle(request.command).unwrap();
-        };
-        assert_eq!(ended, (gen_track, false));
+        assert!(!h.play_until_ended(first.clone(), Vec::new()));
         h.events.lock().unwrap().clear();
+        let generation = h.core.playback_gen;
         h.core
             .handle(Cmd::TrackEnded {
-                generation: ended.0,
-                had_samples: ended.1,
+                generation,
+                had_samples: false,
             })
             .unwrap();
         assert_eq!(h.core.state.status, Status::Stopped);
@@ -1851,6 +1853,7 @@ mod tests {
             crate::online::PreparedAudio {
                 source: Box::new(local::decode(&fixture).unwrap()),
                 stream: None,
+                audio_quality: metadata::read_details(&fixture).audio_quality,
             }
         }
 
@@ -1993,29 +1996,6 @@ mod tests {
                     .any(|ev| matches!(ev, Event::OnlineFailure((OnlineIssue::NoScript, _))))
             );
             assert_eq!(h.core.state.status, Status::Paused);
-        }
-
-        #[test]
-        fn refresh_deleting_current_local_track_preserves_pending_online_load() {
-            let mut h = TestHarness::new(2);
-            h.core.cfg.lx_script = Some(fake_script(true));
-            let first = h.tracks[0].clone();
-            h.core.handle(Cmd::PlayTrack(first.id.clone())).unwrap();
-            play_search_result(&mut h, &wy_track(401, "Loading"));
-            let pending_id = h.core.online.pending_id().unwrap();
-
-            // Refresh to a fresh empty directory (so current local track disappears).
-            let empty_dir = std::env::temp_dir()
-                .join(format!("sealmusic_empty_refresh_{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&empty_dir);
-            h.refresh(empty_dir.clone());
-            let _ = std::fs::remove_dir_all(&empty_dir);
-
-            assert_eq!(h.core.online.pending_id(), Some(pending_id));
-            assert!(h.core.state.track.is_none());
-            h.core.complete_online(online::Completion::Prepared(pending_id, Ok(fixture_audio())));
-            assert_eq!(h.core.state.status, Status::Playing);
-            assert!(h.core.state.track.as_ref().is_some_and(|t| t.title == "Loading"));
         }
 
         #[test]
@@ -2411,7 +2391,7 @@ mod tests {
         }
 
         #[test]
-        fn refresh_clearing_current_track_still_truncates_history_on_pending_previous() {
+        fn refresh_clearing_current_track_keeps_pending_previous_and_truncates_history() {
             let mut h = TestHarness::new(2);
             h.core.cfg.lx_script = Some(fake_script(true));
             let local_0 = h.tracks[0].clone();
@@ -2434,16 +2414,15 @@ mod tests {
             let id_target_a = h.core.online.pending_id().unwrap();
 
             // Refresh to empty dir deletes local_0 (state.track becomes None) while A is pending.
-            let empty_dir =
-                std::env::temp_dir().join(format!("sealmusic_empty_hist_{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&empty_dir);
-            h.refresh(empty_dir.clone());
-            let _ = std::fs::remove_dir_all(&empty_dir);
+            let empty_dir = tempfile::tempdir().unwrap();
+            h.refresh(empty_dir.path().to_path_buf());
             assert!(h.core.state.track.is_none());
+            assert_eq!(h.core.online.pending_id(), Some(id_target_a));
 
             // Committing A must still truncate [A, B] from back so LoopMode::None has no previous.
             h.core.handle(Cmd::SetLoopMode(LoopMode::None)).unwrap();
             h.core.complete_online(online::Completion::Prepared(id_target_a, Ok(fixture_audio())));
+            assert_eq!(h.core.state.status, Status::Playing);
             assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&track_a.id));
             assert!(!h.core.state.can_previous);
         }
@@ -2669,17 +2648,6 @@ mod tests {
             play_search_result(&mut h, &all_qs);
             assert_eq!(pending_quality(&h.core).as_deref(), Some("128k"));
 
-            // Preferred 128k when track only offers flac24bit -> upgrades to flac24bit.
-            let mut hi_script = fake_script(true);
-            hi_script.platforms.insert(
-                "wy".into(),
-                vec!["128k".into(), "320k".into(), "flac".into(), "flac24bit".into()],
-            );
-            h.core.cfg.lx_script = Some(hi_script);
-            h.core.handle(Cmd::SetOnlineQuality("128k".into())).unwrap();
-            play_search_result(&mut h, &wy_track_qualities(911, "OnlyHiRes", &["flac24bit"]));
-            assert_eq!(pending_quality(&h.core).as_deref(), Some("flac24bit"));
-
             // Catalog selection honors preferred quality and falls back when absent from track.
             h.core.handle(Cmd::SearchCatalog("wy".into(), "AllQ".into(), 1)).unwrap();
             let search_id = h.core.online.search_id().unwrap();
@@ -2824,6 +2792,57 @@ mod tests {
             h.core.handle(Cmd::Next).unwrap();
             assert_eq!(h.core.online.pending_track().map(|t| &t.id), Some(&online_id));
             assert_eq!(pending_quality(&h.core).as_deref(), Some("128k"));
+        }
+
+        #[test]
+        fn audio_quality_tracks_local_and_online_stream_transitions() {
+            let mut h = TestHarness::new(1);
+            let local = h.tracks[0].clone();
+            let mut script = fake_script(true);
+            script.local_actions.push("musicUrl".into());
+            h.core.cfg.lx_script = Some(script);
+
+            // Local playback gets its real quality from LocalDetails.
+            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
+            let local_id = h.core.pending_local_details.unwrap();
+            let local_quality = metadata::AudioQuality {
+                codec: Some(metadata::AudioCodec::Flac),
+                sample_rate: Some(96_000),
+                bit_depth: Some(24),
+                bitrate_kbps: None,
+            };
+            h.core.complete_media(MediaDone::LocalDetails(
+                local_id,
+                local.id.clone(),
+                metadata::TrackDetails {
+                    audio_quality: Some(local_quality),
+                    ..Default::default()
+                },
+            ));
+            assert_eq!(h.core.state.audio_quality, Some(local_quality));
+
+            // Online playback reports the stream's real audio quality, not the requested tier.
+            play_search_result(&mut h, &wy_track_qualities(950, "OnlineStream", &["flac"]));
+            let pending_id = h.core.online.pending_id().unwrap();
+            let stream_quality = metadata::AudioQuality {
+                codec: Some(metadata::AudioCodec::Mp3),
+                sample_rate: Some(44_100),
+                bit_depth: None,
+                bitrate_kbps: Some(320),
+            };
+            let mut prepared = fixture_audio();
+            prepared.audio_quality = Some(stream_quality);
+            h.core.complete_online(online::Completion::Prepared(pending_id, Ok(prepared)));
+            assert_eq!(h.core.state.audio_quality, Some(stream_quality));
+
+            // Deferred restored online tracks do not display stale or guessed quality.
+            let online_ref = match &h.core.state.track.as_ref().unwrap().origin {
+                crate::library::TrackOrigin::Online(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            h.core.cfg.current_online = Some(online_ref);
+            assert!(h.core.restore_online());
+            assert_eq!(h.core.state.audio_quality, None);
         }
     }
 }

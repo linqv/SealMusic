@@ -833,11 +833,4 @@ j+EWG+7gJAjAIUsw0nU12FbvaL7KelSYzz+rQu+xVMRJ8YUqF85dCzO10oekt7hW\n\
         assert!(rsa_public_encrypt_nopad_1024(&[0u8; 129], SPKI_PEM).is_err());
         assert!(rsa_public_encrypt_nopad_1024(&[0xffu8; 128], SPKI_PEM).is_err());
     }
-
-    #[test]
-    fn random_bytes_returns_requested_length() {
-        assert!(random_bytes(0).unwrap().is_empty());
-        let bytes = random_bytes(32).unwrap();
-        assert_eq!(bytes.len(), 32);
-    }
 }

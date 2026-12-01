@@ -1,4 +1,8 @@
-use std::path::Path;
+use std::{
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
@@ -7,9 +11,11 @@ use jpeg_decoder::{CodingProcess, Decoder as JpegDecoder, PixelFormat};
 use lofty::{
     config::ParseOptions,
     error::FileParseError,
-    file::{AudioFile, TaggedFileExt},
+    file::{AudioFile, FileType, TaggedFile, TaggedFileExt},
+    mp4::{Mp4Codec, Mp4File, Mp4Properties},
     picture::PictureType,
     probe::Probe,
+    properties::FileProperties,
     tag::{Accessor, ItemKey},
 };
 
@@ -128,6 +134,117 @@ impl AmbientCovers {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioCodec {
+    Flac,
+    Alac,
+    Wav,
+    Aiff,
+    Ape,
+    WavPack,
+    Mp3,
+    Aac,
+    Vorbis,
+    Opus,
+    Mpc,
+    Speex,
+}
+
+impl AudioCodec {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Flac => "FLAC",
+            Self::Alac => "ALAC",
+            Self::Wav => "WAV",
+            Self::Aiff => "AIFF",
+            Self::Ape => "APE",
+            Self::WavPack => "WV",
+            Self::Mp3 => "MP3",
+            Self::Aac => "AAC",
+            Self::Vorbis => "OGG",
+            Self::Opus => "OPUS",
+            Self::Mpc => "MPC",
+            Self::Speex => "SPEEX",
+        }
+    }
+
+    pub const fn is_lossless(self) -> bool {
+        matches!(
+            self,
+            Self::Flac | Self::Alac | Self::Wav | Self::Aiff | Self::Ape | Self::WavPack
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AudioQuality {
+    pub codec: Option<AudioCodec>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
+}
+
+fn format_sample_rate(hz: u32) -> String {
+    if hz >= 1000 {
+        if hz.is_multiple_of(1000) {
+            format!("{}kHz", hz / 1000)
+        } else if hz.is_multiple_of(100) {
+            format!("{}.{}kHz", hz / 1000, (hz % 1000) / 100)
+        } else {
+            let formatted = format!("{:.2}", f64::from(hz) / 1000.0);
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            format!("{trimmed}kHz")
+        }
+    } else {
+        format!("{hz}Hz")
+    }
+}
+
+impl AudioQuality {
+    pub fn is_empty(&self) -> bool {
+        self.codec.is_none()
+            && self.sample_rate.is_none()
+            && self.bit_depth.is_none()
+            && self.bitrate_kbps.is_none()
+    }
+
+    pub fn with_fallback_sample_rate(mut self, sample_rate: Option<u32>) -> Self {
+        if self.sample_rate.is_none() {
+            self.sample_rate = sample_rate.filter(|&r| r > 0);
+        }
+        self
+    }
+
+    pub fn display_label(&self) -> slint::SharedString {
+        let sr = self.sample_rate.filter(|&r| r > 0).map(format_sample_rate);
+        let bd = self.bit_depth.filter(|&b| b > 0);
+        let br = self.bitrate_kbps.filter(|&b| b > 0);
+        let text = match self.codec {
+            Some(codec) if codec.is_lossless() => match (bd, sr) {
+                (Some(bits), Some(rate)) => format!("{} · {bits}bit/{rate}", codec.label()),
+                (None, Some(rate)) => format!("{} · {rate}", codec.label()),
+                (Some(bits), None) => format!("{} · {bits}bit", codec.label()),
+                (None, None) => match br {
+                    Some(kbps) => format!("{} · {kbps}kbps", codec.label()),
+                    None => codec.label().to_owned(),
+                },
+            },
+            Some(codec) => match (br, sr) {
+                (Some(kbps), _) => format!("{} · {kbps}kbps", codec.label()),
+                (None, Some(rate)) => format!("{} · {rate}", codec.label()),
+                (None, None) => codec.label().to_owned(),
+            },
+            None => match (bd, sr, br) {
+                (Some(bits), Some(rate), _) => format!("{bits}bit/{rate}"),
+                (_, _, Some(kbps)) => format!("{kbps}kbps"),
+                (_, Some(rate), None) => rate,
+                _ => String::new(),
+            },
+        };
+        text.into()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TrackDetails {
     pub cover: Option<CoverImage>,
@@ -135,6 +252,7 @@ pub struct TrackDetails {
     pub palette: Option<CoverPalette>,
     pub cover_source: Option<Arc<CoverSource>>,
     pub lyrics: Vec<LyricLine>,
+    pub audio_quality: Option<AudioQuality>,
 }
 
 impl TrackDetails {
@@ -581,7 +699,106 @@ fn scale_cover(img: DynamicImage) -> DynamicImage {
     }
 }
 
-fn extract_details(tagged: Option<&lofty::file::TaggedFile>, path: Option<&Path>) -> TrackDetails {
+fn codec_from_file_type(file_type: FileType) -> Option<AudioCodec> {
+    match file_type {
+        FileType::Flac => Some(AudioCodec::Flac),
+        FileType::Mpeg => Some(AudioCodec::Mp3),
+        FileType::Wav => Some(AudioCodec::Wav),
+        FileType::Vorbis => Some(AudioCodec::Vorbis),
+        FileType::Opus => Some(AudioCodec::Opus),
+        FileType::Aac => Some(AudioCodec::Aac),
+        FileType::Aiff => Some(AudioCodec::Aiff),
+        FileType::Ape => Some(AudioCodec::Ape),
+        FileType::WavPack => Some(AudioCodec::WavPack),
+        FileType::Mpc => Some(AudioCodec::Mpc),
+        FileType::Speex => Some(AudioCodec::Speex),
+        _ => None,
+    }
+}
+
+fn quality_from_properties(file_type: FileType, props: &FileProperties) -> Option<AudioQuality> {
+    let quality = AudioQuality {
+        codec: codec_from_file_type(file_type),
+        sample_rate: props.sample_rate().filter(|&r| r > 0),
+        bit_depth: props.bit_depth().filter(|&b| b > 0),
+        bitrate_kbps: props
+            .audio_bitrate()
+            .filter(|&b| b > 0)
+            .or_else(|| props.overall_bitrate().filter(|&b| b > 0)),
+    };
+    (!quality.is_empty()).then_some(quality)
+}
+
+fn quality_from_mp4(props: &Mp4Properties) -> Option<AudioQuality> {
+    let codec = props.codec().and_then(|c| match c {
+        Mp4Codec::AAC => Some(AudioCodec::Aac),
+        Mp4Codec::ALAC => Some(AudioCodec::Alac),
+        Mp4Codec::FLAC => Some(AudioCodec::Flac),
+        Mp4Codec::MP3 => Some(AudioCodec::Mp3),
+        _ => None,
+    });
+    let quality = AudioQuality {
+        codec,
+        sample_rate: props.sample_rate().filter(|&r| r > 0),
+        bit_depth: props.bit_depth().filter(|&b| b > 0),
+        bitrate_kbps: props
+            .audio_bitrate()
+            .filter(|&b| b > 0)
+            .or_else(|| props.overall_bitrate().filter(|&b| b > 0)),
+    };
+    (!quality.is_empty()).then_some(quality)
+}
+
+fn read_tagged_and_quality<R: Read + Seek>(
+    mut reader: R,
+    path_hint: Option<&Path>,
+) -> (Option<TaggedFile>, Option<AudioQuality>) {
+    let file_type = Probe::new(&mut reader)
+        .guess_file_type()
+        .ok()
+        .and_then(|probe| probe.file_type())
+        .or_else(|| path_hint.and_then(FileType::from_path));
+    let Some(file_type) = file_type else {
+        return (None, None);
+    };
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return (None, None);
+    }
+    if file_type == FileType::Mp4 {
+        if let Ok(mp4) = Mp4File::read_from(&mut reader, ParseOptions::new()) {
+            let quality = quality_from_mp4(mp4.properties());
+            return (Some(TaggedFile::from(mp4)), quality);
+        }
+        if reader.seek(SeekFrom::Start(0)).is_ok()
+            && let Ok(mp4) =
+                Mp4File::read_from(&mut reader, ParseOptions::new().read_tags(false))
+        {
+            return (None, quality_from_mp4(mp4.properties()));
+        }
+        return (None, None);
+    }
+    if let Ok(tagged) =
+        Probe::with_file_type(&mut reader, file_type).options(ParseOptions::new()).read()
+    {
+        let quality = quality_from_properties(tagged.file_type(), tagged.properties());
+        return (Some(tagged), quality);
+    }
+    if reader.seek(SeekFrom::Start(0)).is_ok()
+        && let Ok(tagged) = Probe::with_file_type(&mut reader, file_type)
+            .options(ParseOptions::new().read_tags(false))
+            .read()
+    {
+        let quality = quality_from_properties(tagged.file_type(), tagged.properties());
+        return (None, quality);
+    }
+    (None, None)
+}
+
+fn extract_details(
+    tagged: Option<&TaggedFile>,
+    audio_quality: Option<AudioQuality>,
+    path: Option<&Path>,
+) -> TrackDetails {
     let tag = tagged.and_then(|file| file.primary_tag().or_else(|| file.first_tag()));
     let picture = tag.and_then(|tag| {
         tag.get_picture_type(PictureType::CoverFront).or_else(|| tag.pictures().first())
@@ -595,23 +812,189 @@ fn extract_details(tagged: Option<&lofty::file::TaggedFile>, path: Option<&Path>
         Some(path) => read_lyrics(path, embedded),
         None => super::lyrics::parse_lyrics(embedded.unwrap_or_default()),
     };
+    details.audio_quality = audio_quality;
     details
 }
 
 pub fn read_details(path: &Path) -> TrackDetails {
-    let tagged = Probe::open(path)
+    let (tagged, audio_quality) = File::open(path)
         .ok()
-        .and_then(|probe| probe.options(ParseOptions::new().read_properties(false)).read().ok());
-    extract_details(tagged.as_ref(), Some(path))
+        .map(|file| read_tagged_and_quality(BufReader::new(file), Some(path)))
+        .unwrap_or((None, None));
+    extract_details(tagged.as_ref(), audio_quality, Some(path))
 }
 
 #[cfg(target_os = "linux")]
-pub fn read_details_from_reader<R: std::io::Read + std::io::Seek>(reader: R) -> TrackDetails {
-    let tagged = Probe::new(reader)
-        .guess_file_type()
-        .ok()
-        .and_then(|probe| probe.options(ParseOptions::new().read_properties(false)).read().ok());
-    extract_details(tagged.as_ref(), None)
+pub fn read_details_from_reader<R: Read + Seek>(reader: R) -> TrackDetails {
+    let (tagged, audio_quality) = read_tagged_and_quality(BufReader::new(reader), None);
+    extract_details(tagged.as_ref(), audio_quality, None)
+}
+
+#[cfg(target_os = "linux")]
+fn skip_id3v2(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 10 && &bytes[..3] == b"ID3" {
+        let flags = bytes[5];
+        let size = (usize::from(bytes[6] & 0x7F) << 21)
+            | (usize::from(bytes[7] & 0x7F) << 14)
+            | (usize::from(bytes[8] & 0x7F) << 7)
+            | usize::from(bytes[9] & 0x7F);
+        let footer = if flags & 0x10 != 0 {
+            10
+        } else {
+            0
+        };
+        let total = 10usize.saturating_add(size).saturating_add(footer);
+        bytes.get(total..).unwrap_or(&[])
+    } else {
+        bytes
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_mp3_frame_header(header: [u8; 4]) -> Option<(u32, u32, usize)> {
+    const MPEG1_L3_BITRATES: [u32; 16] =
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+    const MPEG2_L3_BITRATES: [u32; 16] =
+        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+    const MPEG1_SR: [u32; 3] = [44_100, 48_000, 32_000];
+    const MPEG2_SR: [u32; 3] = [22_050, 24_000, 16_000];
+    const MPEG25_SR: [u32; 3] = [11_025, 12_000, 8_000];
+
+    if header[0] != 0xFF || (header[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version = (header[1] >> 3) & 0x03;
+    let layer = (header[1] >> 1) & 0x03;
+    if version == 1 || layer != 1 {
+        return None;
+    }
+    let br_idx = usize::from((header[2] >> 4) & 0x0F);
+    let sr_idx = usize::from((header[2] >> 2) & 0x03);
+    if br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    let bitrate = if version == 3 {
+        MPEG1_L3_BITRATES[br_idx]
+    } else {
+        MPEG2_L3_BITRATES[br_idx]
+    };
+    let sample_rate = match version {
+        3 => MPEG1_SR[sr_idx],
+        2 => MPEG2_SR[sr_idx],
+        0 => MPEG25_SR[sr_idx],
+        _ => return None,
+    };
+    let padding = usize::from((header[2] >> 1) & 0x01);
+    let coeff = if version == 3 {
+        144_000
+    } else {
+        72_000
+    };
+    let frame_len = (coeff * bitrate as usize) / sample_rate as usize + padding;
+    (frame_len >= 4).then_some((bitrate, sample_rate, frame_len))
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_header_quality(bytes: &[u8], fallback_sample_rate: u32) -> Option<AudioQuality> {
+    let fallback_sr = (fallback_sample_rate > 0).then_some(fallback_sample_rate);
+    let body = skip_id3v2(bytes);
+
+    if body.len() >= 42 && &body[..4] == b"fLaC" {
+        let block_type = body[4] & 0x7F;
+        let block_len =
+            (usize::from(body[5]) << 16) | (usize::from(body[6]) << 8) | usize::from(body[7]);
+        if block_type == 0 && block_len >= 34 {
+            let info = &body[8..42];
+            let sr = (u32::from(info[10]) << 12)
+                | (u32::from(info[11]) << 4)
+                | (u32::from(info[12]) >> 4);
+            let bd = (((info[12] & 0x01) << 4) | (info[13] >> 4)) + 1;
+            return Some(AudioQuality {
+                codec: Some(AudioCodec::Flac),
+                sample_rate: (sr > 0).then_some(sr).or(fallback_sr),
+                bit_depth: (bd > 0).then_some(bd),
+                bitrate_kbps: None,
+            });
+        }
+    }
+
+    if bytes.len() >= 36 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut offset = 12usize;
+        while offset + 8 <= bytes.len() {
+            let id = &bytes[offset..offset + 4];
+            let chunk_len = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap())
+                as usize;
+            let data_start = offset + 8;
+            if id == b"fmt " && chunk_len >= 16 && data_start + 16 <= bytes.len() {
+                let fmt = &bytes[data_start..data_start + 16];
+                let sr = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                let bd = u16::from_le_bytes(fmt[14..16].try_into().unwrap());
+                return Some(AudioQuality {
+                    codec: Some(AudioCodec::Wav),
+                    sample_rate: (sr > 0).then_some(sr).or(fallback_sr),
+                    bit_depth: (bd > 0 && bd <= 64).then_some(bd as u8),
+                    bitrate_kbps: None,
+                });
+            }
+            let advance = 8usize.saturating_add(chunk_len).saturating_add(chunk_len & 1);
+            if advance == 0 {
+                break;
+            }
+            offset = offset.saturating_add(advance);
+        }
+    }
+
+    if bytes.len() >= 28 && &bytes[..4] == b"OggS" {
+        let segments = usize::from(bytes[26]);
+        let payload_start = 27 + segments;
+        if let Some(payload) = bytes.get(payload_start..) {
+            if payload.len() >= 30 && &payload[..7] == b"\x01vorbis" {
+                let sr = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+                let nominal = i32::from_le_bytes(payload[20..24].try_into().unwrap());
+                return Some(AudioQuality {
+                    codec: Some(AudioCodec::Vorbis),
+                    sample_rate: (sr > 0).then_some(sr).or(fallback_sr),
+                    bit_depth: None,
+                    bitrate_kbps: (nominal > 0).then_some((nominal as u32) / 1000),
+                });
+            }
+            if payload.len() >= 8 && &payload[..8] == b"OpusHead" {
+                return Some(AudioQuality {
+                    codec: Some(AudioCodec::Opus),
+                    sample_rate: fallback_sr,
+                    bit_depth: None,
+                    bitrate_kbps: None,
+                });
+            }
+        }
+    }
+
+    let scan_limit = body.len().saturating_sub(4).min(4096);
+    for i in 0..=scan_limit {
+        if let Some(hdr) = body.get(i..i + 4)
+            && let Some((bitrate, sr, frame_len)) =
+                parse_mp3_frame_header([hdr[0], hdr[1], hdr[2], hdr[3]])
+        {
+            let second_ok = body.get(i + frame_len..i + frame_len + 4).is_none_or(|next| {
+                parse_mp3_frame_header([next[0], next[1], next[2], next[3]]).is_some()
+            });
+            if second_ok {
+                let frame_slice = &body[i..body.len().min(i + frame_len.min(200))];
+                let is_vbr_header = frame_slice.windows(4).any(|w| w == b"Xing" || w == b"VBRI");
+                return Some(AudioQuality {
+                    codec: Some(AudioCodec::Mp3),
+                    sample_rate: Some(sr),
+                    bit_depth: None,
+                    bitrate_kbps: (!is_vbr_header).then_some(bitrate),
+                });
+            }
+        }
+    }
+
+    fallback_sr.map(|sr| AudioQuality {
+        sample_rate: Some(sr),
+        ..AudioQuality::default()
+    })
 }
 
 #[cfg(test)]
@@ -630,6 +1013,89 @@ mod tests {
         let details = read_details(&path);
         assert_eq!(details.cover.unwrap().dimensions(), (2, 3));
         assert_eq!(details.lyrics[0].text, "Embedded line");
+        let quality = details.audio_quality.unwrap();
+        assert_eq!(quality.codec, Some(AudioCodec::Flac));
+        assert!(quality.sample_rate.is_some_and(|r| r > 0));
+        assert!(quality.bit_depth.is_some_and(|b| b > 0));
+        assert!(quality.display_label().starts_with("FLAC · "));
+    }
+
+    #[test]
+    fn reads_real_audio_quality_for_aac_and_alac_m4a() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let aac = read_details(&fixtures.join("aac-lc.m4a")).audio_quality.unwrap();
+        assert_eq!(aac.codec, Some(AudioCodec::Aac));
+        assert_eq!(aac.sample_rate, Some(16_000));
+        assert!(aac.display_label().starts_with("AAC · "));
+
+        let alac = read_details(&fixtures.join("alac.m4a")).audio_quality.unwrap();
+        assert_eq!(alac.codec, Some(AudioCodec::Alac));
+        assert_eq!(alac.sample_rate, Some(16_000));
+        assert_eq!(alac.bit_depth, Some(16));
+        assert_eq!(alac.display_label().as_str(), "ALAC · 16bit/16kHz");
+    }
+
+    #[test]
+    fn formats_audio_quality_labels_for_lossless_and_fallbacks() {
+        let lossless = |codec, rate, bits| AudioQuality {
+            codec: Some(codec),
+            sample_rate: Some(rate),
+            bit_depth: Some(bits),
+            // Lossless labels ignore the container bitrate.
+            bitrate_kbps: Some(3100),
+        };
+        assert_eq!(
+            lossless(AudioCodec::Flac, 96_000, 24).display_label().as_str(),
+            "FLAC · 24bit/96kHz"
+        );
+        assert_eq!(
+            lossless(AudioCodec::Wav, 22_050, 16).display_label().as_str(),
+            "WAV · 16bit/22.05kHz"
+        );
+        assert_eq!(AudioQuality::default().display_label().as_str(), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probes_header_quality_for_flac_wav_vorbis_and_mp3_streams() {
+        let flac =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tagged.flac"))
+                .unwrap();
+        let flac_q = probe_header_quality(&flac[..64], 0).unwrap();
+        assert_eq!(flac_q.codec, Some(AudioCodec::Flac));
+        assert!(flac_q.sample_rate.is_some());
+        assert!(flac_q.bit_depth.is_some());
+
+        // Minimal WAV header: 48 kHz, 24-bit stereo.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(36u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 2, 0]);
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(288_000u32.to_le_bytes());
+        wav.extend([6, 0, 24, 0]);
+        let wav_q = probe_header_quality(&wav, 0).unwrap();
+        assert_eq!(wav_q.display_label().as_str(), "WAV · 24bit/48kHz");
+
+        // CBR MPEG1 Layer III 320 kbps, 44.1 kHz (two consecutive frames).
+        let frame_len = (144_000 * 320) / 44_100;
+        let mut mp3 = vec![0u8; frame_len + 4];
+        for pos in [0, frame_len] {
+            mp3[pos] = 0xFF;
+            mp3[pos + 1] = 0xFB;
+            mp3[pos + 2] = 0xE0; // 320 kbps, 44.1 kHz, no padding
+        }
+        let mp3_q = probe_header_quality(&mp3, 0).unwrap();
+        assert_eq!(mp3_q.display_label().as_str(), "MP3 · 320kbps");
+
+        // Xing VBR header frame must not report the header frame's bitrate.
+        let mut vbr = mp3.clone();
+        vbr[36..40].copy_from_slice(b"Xing");
+        let vbr_q = probe_header_quality(&vbr, 0).unwrap();
+        assert_eq!(vbr_q.codec, Some(AudioCodec::Mp3));
+        assert_eq!(vbr_q.bitrate_kbps, None);
+        assert_eq!(vbr_q.display_label().as_str(), "MP3 · 44.1kHz");
     }
 
     #[test]

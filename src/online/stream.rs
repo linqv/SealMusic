@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::{Failure, Result};
 use crate::{
-    library::metadata::{self, TrackDetails},
+    library::metadata::{self, AudioQuality, TrackDetails},
     slint_types::OnlineIssue,
 };
 
@@ -31,6 +31,7 @@ struct Progress {
     seekable: bool,
     duration: Option<Duration>,
     details: Option<TrackDetails>,
+    audio_quality: Option<AudioQuality>,
 }
 
 struct Cache {
@@ -131,11 +132,12 @@ impl Cache {
 
     fn probe_complete_file(&self, context: &str) {
         let written = self.progress.lock().unwrap().written;
-        let embedded = metadata::read_details_from_reader(PosReader {
+        let mut embedded = metadata::read_details_from_reader(PosReader {
             file: &self.file,
             pos: 0,
             len: written,
         });
+        let audio_quality = embedded.audio_quality.take();
         let embedded =
             (embedded.cover.is_some() || !embedded.lyrics.is_empty()).then_some(embedded);
         // Probe duration/seekability, then drop the temporary decoder immediately so
@@ -153,6 +155,7 @@ impl Cache {
         p.duration = duration;
         p.seekable = seekable;
         p.details = embedded;
+        p.audio_quality = audio_quality;
         p.probed = true;
         self.changed.notify_all();
     }
@@ -216,6 +219,10 @@ impl Stream {
     pub fn take_details(&self) -> Option<TrackDetails> {
         self.cache.progress.lock().unwrap().details.take()
     }
+
+    pub fn audio_quality(&self) -> Option<AudioQuality> {
+        self.cache.progress.lock().unwrap().audio_quality
+    }
 }
 
 struct StreamAudio {
@@ -258,6 +265,7 @@ impl Source for StreamAudio {
 pub struct PreparedAudio {
     pub source: Audio,
     pub stream: Option<Stream>,
+    pub audio_quality: Option<AudioQuality>,
 }
 
 async fn receive(
@@ -385,6 +393,21 @@ pub(super) async fn download_and_decode(
             (OnlineIssue::Decode, context.to_owned())
         })??;
     stream.status()?;
+    let fallback_sr = audio.sample_rate().get();
+    let audio_quality = stream
+        .audio_quality()
+        .map(|q| q.with_fallback_sample_rate(Some(fallback_sr)))
+        .or_else(|| {
+            let written = cache.progress.lock().unwrap().written;
+            let probe_len = written.min(64 * 1024) as usize;
+            let mut header = vec![0u8; probe_len];
+            let bytes = if probe_len > 0 && cache.file.read_exact_at(&mut header, 0).is_ok() {
+                &header[..]
+            } else {
+                &[]
+            };
+            metadata::probe_header_quality(bytes, fallback_sr)
+        });
     Ok(PreparedAudio {
         source: Box::new(StreamAudio {
             audio,
@@ -392,5 +415,6 @@ pub(super) async fn download_and_decode(
             using_file,
         }),
         stream: Some(stream),
+        audio_quality,
     })
 }

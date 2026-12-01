@@ -1608,7 +1608,6 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Cursor, Read, Write},
         net::TcpListener,
-        sync::Arc,
         thread,
     };
 
@@ -1643,28 +1642,29 @@ mod tests {
         out
     }
 
-    fn start_server(
+    /// Serves `count` requests with the handler built by `routes(origin)`, then fetches details.
+    fn fetch_from<H>(
+        track: &OnlineTrack,
         count: usize,
-        handler: impl Fn(&str, &str) -> Vec<u8> + Send + Sync + 'static,
-    ) -> (String, thread::JoinHandle<()>) {
+        routes: impl FnOnce(&str) -> H,
+    ) -> TrackDetails
+    where
+        H: Fn(&str) -> Vec<u8> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handler = Arc::new(handler);
-        let join = thread::spawn(move || {
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handler = routes(&origin);
+        let server = thread::spawn(move || {
             for _ in 0..count {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
+                let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request_line = String::new();
-                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let mut content_len = 0usize;
                 let mut line = String::new();
-                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    if line == "\r\n" || line == "\n" {
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
                         break;
                     }
                     if let Some((k, v)) = line.split_once(':')
@@ -1672,19 +1672,21 @@ mod tests {
                     {
                         content_len = v.trim().parse().unwrap_or(0);
                     }
-                    line.clear();
                 }
-                let mut body_bytes = vec![0u8; content_len];
-                if content_len > 0 {
-                    let _ = reader.read_exact(&mut body_bytes);
-                }
-                let body = String::from_utf8_lossy(&body_bytes);
-                let resp = handler(&path, &body);
-                let _ = stream.write_all(&resp);
-                let _ = stream.flush();
+                let _ = reader.read_exact(&mut vec![0u8; content_len]);
+                let _ = stream.write_all(&handler(&path));
             }
         });
-        (format!("http://{addr}"), join)
+        let details = runtime()
+            .block_on(fetch_details_with(
+                &client(),
+                &endpoints_for(&origin),
+                track,
+                Default::default(),
+            ))
+            .unwrap();
+        server.join().unwrap();
+        details
     }
 
     fn endpoints_for(origin: &str) -> Endpoints {
@@ -1745,47 +1747,23 @@ mod tests {
              [00:06.88]<0,0>那该有多好\n\
              [00:06.88]",
         );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let cover_url = format!("{origin}/cover.png");
-        let server = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let mut hdr = String::new();
-                while reader
-                    .read_line(&mut hdr)
-                    .is_ok_and(|n| n > 0 && hdr != "\r\n" && hdr != "\n")
-                {
-                    hdr.clear();
-                }
-                let resp = if path.starts_with("/kw/pic") {
-                    http_resp("200 OK", "text/plain", cover_url.as_bytes())
-                } else if path == "/cover.png" {
-                    http_resp("200 OK", "image/png", &png2)
-                } else {
-                    http_resp("200 OK", "application/octet-stream", &mobi2)
-                };
-                stream.write_all(&resp).unwrap();
-            }
-        });
         let track = OnlineTrack::from_info(json!({
             "source": "kw", "name": "Lemon", "singer": "Artist", "songmid": "228908",
             "types": [{"type": "128k"}],
         }))
         .unwrap();
-        let details = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin),
-                &track,
-                Default::default(),
-            ))
-            .unwrap();
-        server.join().unwrap();
+        let details = fetch_from(&track, 3, |origin| {
+            let cover_url = format!("{origin}/cover.png");
+            move |path| {
+                if path.starts_with("/kw/pic") {
+                    http_resp("200 OK", "text/plain", cover_url.as_bytes())
+                } else if path == "/cover.png" {
+                    http_resp("200 OK", "image/png", &png2)
+                } else {
+                    http_resp("200 OK", "application/octet-stream", &mobi2)
+                }
+            }
+        });
         assert_eq!(details.cover.unwrap().dimensions(), (4, 4));
         let texts: Vec<_> = details.lyrics.iter().map(|l| (l.time, l.text.as_str())).collect();
         assert_eq!(
@@ -1799,31 +1777,17 @@ mod tests {
         );
 
         // Fallback to H5 when mobi.s fails and pic returns NO_PIC.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin2 = format!("http://{}", listener.local_addr().unwrap());
-        let cover_url2 = format!("{origin2}/h5cover.png");
-        let server2 = thread::spawn(move || {
-            for _ in 0..5 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let mut hdr = String::new();
-                while reader
-                    .read_line(&mut hdr)
-                    .is_ok_and(|n| n > 0 && hdr != "\r\n" && hdr != "\n")
-                {
-                    hdr.clear();
-                }
-                let resp = if path.starts_with("/kw/pic") {
+        let fallback = fetch_from(&track, 5, |origin| {
+            let cover_url = format!("{origin}/h5cover.png");
+            move |path| {
+                if path.starts_with("/kw/pic") {
                     http_resp("200 OK", "text/plain", b"NO_PIC")
                 } else if path.starts_with("/kw/mobi") {
                     http_resp("500 Internal Server Error", "text/plain", b"err")
                 } else if path.starts_with("/kw/h5") {
                     let body = json!({
                         "data": {
-                            "songinfo": {"pic": cover_url2},
+                            "songinfo": {"pic": cover_url},
                             "lrclist": [
                                 {"time": "1.54", "lineLyric": "夢ならば"},
                                 {"time": "2.88", "lineLyric": "如果只是一场梦"},
@@ -1836,19 +1800,9 @@ mod tests {
                     http_resp("200 OK", "application/json", body.as_bytes())
                 } else {
                     http_resp("200 OK", "image/png", &png)
-                };
-                stream.write_all(&resp).unwrap();
+                }
             }
         });
-        let fallback = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin2),
-                &track,
-                Default::default(),
-            ))
-            .unwrap();
-        server2.join().unwrap();
         assert_eq!(fallback.cover.unwrap().dimensions(), (4, 4));
         assert_eq!(fallback.lyrics.len(), 4);
         assert_eq!(fallback.lyrics[3].text, "那该有多好");
@@ -1871,34 +1825,15 @@ mod tests {
              [1540,1340]<0,500,0>夢<500,840,0>ならば\n\
              [2880,4000]<0,2000,0>どれほど&#38;よかった"
         ));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let cover_tpl = format!("{origin}/stdmusic/{{size}}/cover.png");
-        let server = thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let mut content_len = 0usize;
-                let mut hdr = String::new();
-                while reader
-                    .read_line(&mut hdr)
-                    .is_ok_and(|n| n > 0 && hdr != "\r\n" && hdr != "\n")
-                {
-                    if let Some((k, v)) = hdr.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                    hdr.clear();
-                }
-                let mut discard = vec![0u8; content_len];
-                if content_len > 0 {
-                    let _ = reader.read_exact(&mut discard);
-                }
-                let resp = if path.starts_with("/kg/privilege") {
+        let track = OnlineTrack::from_info(json!({
+            "source": "kg", "name": "Lemon", "singer": "Artist", "songmid": 1002,
+            "hash": "aabbcc", "_interval": 185, "types": [{"type": "128k", "hash": "aabbcc"}],
+        }))
+        .unwrap();
+        let details = fetch_from(&track, 4, |origin| {
+            let cover_tpl = format!("{origin}/stdmusic/{{size}}/cover.png");
+            move |path| {
+                if path.starts_with("/kg/privilege") {
                     let body = json!({
                         "data": [{"info": {"image": cover_tpl, "imgsize": [150, 480]}}]
                     })
@@ -1917,24 +1852,9 @@ mod tests {
                     assert!(path.contains("fmt=krc"));
                     let body = json!({"fmt": "krc", "content": krc}).to_string();
                     http_resp("200 OK", "application/json", body.as_bytes())
-                };
-                stream.write_all(&resp).unwrap();
+                }
             }
         });
-        let track = OnlineTrack::from_info(json!({
-            "source": "kg", "name": "Lemon", "singer": "Artist", "songmid": 1002,
-            "hash": "aabbcc", "_interval": 185, "types": [{"type": "128k", "hash": "aabbcc"}],
-        }))
-        .unwrap();
-        let details = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin),
-                &track,
-                Default::default(),
-            ))
-            .unwrap();
-        server.join().unwrap();
         assert_eq!(details.cover.unwrap().dimensions(), (6, 6));
         let texts: Vec<_> = details.lyrics.iter().map(|l| (l.time, l.text.as_str())).collect();
         assert_eq!(
@@ -1963,79 +1883,53 @@ mod tests {
         let png = png_bytes(5, 5);
 
         // 1. QQ Music (tx): albumMid cover + musicu PlayLyricInfo cleaning `//` placeholder trans.
-        let png_tx = png.clone();
-        let (origin_tx, server_tx) = start_server(2, move |path, _| {
-            if path == "/tx/pic/T002R500x500M000albMid.jpg" {
-                http_resp("200 OK", "image/png", &png_tx)
-            } else if path == "/tx/musicu" {
-                let body = json!({
-                    "code": 0,
-                    "req": {
-                        "code": 0,
-                        "data": {
-                            "lyric": BASE64.encode("[00:00.00]词：测试\n[00:01.54]夢 &amp; 光"),
-                            "trans": BASE64.encode("[00:00.00]//\n[00:01.54]梦与光"),
-                        }
-                    }
-                })
-                .to_string();
-                http_resp("200 OK", "application/json", body.as_bytes())
-            } else {
-                http_resp("404 Not Found", "text/plain", b"")
-            }
-        });
         let tx_track = OnlineTrack::from_info(json!({
             "source": "tx", "name": "Song", "singer": "Artist", "songmid": "MID1",
             "strMediaMid": "MEDIA1", "albumMid": "albMid", "songId": 42,
             "types": [{"type": "128k"}],
         }))
         .unwrap();
-        let tx_details = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin_tx),
-                &tx_track,
-                Default::default(),
-            ))
-            .unwrap();
-        server_tx.join().unwrap();
+        let png_tx = png.clone();
+        let tx_details = fetch_from(&tx_track, 2, |_| {
+            move |path| {
+                if path == "/tx/pic/T002R500x500M000albMid.jpg" {
+                    http_resp("200 OK", "image/png", &png_tx)
+                } else if path == "/tx/musicu" {
+                    let body = json!({
+                        "code": 0,
+                        "req": {
+                            "code": 0,
+                            "data": {
+                                "lyric": BASE64.encode("[00:00.00]词：测试\n[00:01.54]夢 &amp; 光"),
+                                "trans": BASE64.encode("[00:00.00]//\n[00:01.54]梦与光"),
+                            }
+                        }
+                    })
+                    .to_string();
+                    http_resp("200 OK", "application/json", body.as_bytes())
+                } else {
+                    http_resp("404 Not Found", "text/plain", b"")
+                }
+            }
+        });
         assert_eq!(tx_details.cover.unwrap().dimensions(), (5, 5));
         let tx_lines: Vec<_> = tx_details.lyrics.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(tx_lines, vec!["词：测试", "夢 & 光", "梦与光"]);
 
         // 2. NetEase (wy): missing img falls back to eapi song detail; yrc aligns ytlrc within 100ms.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin_wy = format!("http://{}", listener.local_addr().unwrap());
-        let wy_cover_url = format!("{origin_wy}/wy.png");
+        let wy_track = OnlineTrack::from_info(json!({
+            "source": "wy", "name": "Lemon", "singer": "米津玄師", "songmid": 536622304,
+            "types": [{"type": "128k"}],
+        }))
+        .unwrap();
         let png_wy = png.clone();
-        let server_wy = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let mut content_len = 0usize;
-                let mut hdr = String::new();
-                while reader
-                    .read_line(&mut hdr)
-                    .is_ok_and(|n| n > 0 && hdr != "\r\n" && hdr != "\n")
-                {
-                    if let Some((k, v)) = hdr.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                    hdr.clear();
-                }
-                let mut discard = vec![0u8; content_len];
-                if content_len > 0 {
-                    let _ = reader.read_exact(&mut discard);
-                }
-                let resp = if path == "/wy/detail" {
+        let wy_details = fetch_from(&wy_track, 3, |origin| {
+            let cover_url = format!("{origin}/wy.png");
+            move |path| {
+                if path == "/wy/detail" {
                     let body = json!({
                         "code": 200,
-                        "songs": [{"al": {"picUrl": wy_cover_url}}]
+                        "songs": [{"al": {"picUrl": cover_url}}]
                     })
                     .to_string();
                     http_resp("200 OK", "application/json", body.as_bytes())
@@ -2054,24 +1948,9 @@ mod tests {
                     })
                     .to_string();
                     http_resp("200 OK", "application/json", body.as_bytes())
-                };
-                stream.write_all(&resp).unwrap();
+                }
             }
         });
-        let wy_track = OnlineTrack::from_info(json!({
-            "source": "wy", "name": "Lemon", "singer": "米津玄師", "songmid": 536622304,
-            "types": [{"type": "128k"}],
-        }))
-        .unwrap();
-        let wy_details = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin_wy),
-                &wy_track,
-                Default::default(),
-            ))
-            .unwrap();
-        server_wy.join().unwrap();
         assert_eq!(wy_details.cover.unwrap().dimensions(), (5, 5));
         let wy_lines: Vec<_> =
             wy_details.lyrics.iter().map(|l| (l.time, l.text.as_str())).collect();
@@ -2088,70 +1967,33 @@ mod tests {
         assert!((wy_details.lyrics[1].words[1].duration - 0.84).abs() < 1e-4);
 
         // 3. Migu (mg): resourceinfo fallback resolves both albumImgs cover and lrcUrl/trcUrl.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin_mg = format!("http://{}", listener.local_addr().unwrap());
-        let mg_img = format!("{origin_mg}/mg.png");
-        let mg_lrc = format!("{origin_mg}/1.lrc");
-        let mg_trc = format!("{origin_mg}/1.trc");
-        let server_mg = thread::spawn(move || {
-            for _ in 0..5 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let mut content_len = 0usize;
-                let mut hdr = String::new();
-                while reader
-                    .read_line(&mut hdr)
-                    .is_ok_and(|n| n > 0 && hdr != "\r\n" && hdr != "\n")
-                {
-                    if let Some((k, v)) = hdr.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                    hdr.clear();
-                }
-                let mut discard = vec![0u8; content_len];
-                if content_len > 0 {
-                    let _ = reader.read_exact(&mut discard);
-                }
-                let resp = if path.starts_with("/mg/resource") {
-                    let body = json!({
-                        "code": "000000",
-                        "resource": [{
-                            "albumImgs": [{"imgSizeType": "03", "img": mg_img}],
-                            "lrcUrl": mg_lrc,
-                            "trcUrl": mg_trc,
-                        }]
-                    })
-                    .to_string();
-                    http_resp("200 OK", "application/json", body.as_bytes())
+        let mg_track = OnlineTrack::from_info(json!({
+            "source": "mg", "name": "晴天", "singer": "周杰伦", "songmid": "MG2",
+            "copyrightId": "CP2", "types": [{"type": "128k"}],
+        }))
+        .unwrap();
+        let mg_details = fetch_from(&mg_track, 5, |origin| {
+            let resource = json!({
+                "code": "000000",
+                "resource": [{
+                    "albumImgs": [{"imgSizeType": "03", "img": format!("{origin}/mg.png")}],
+                    "lrcUrl": format!("{origin}/1.lrc"),
+                    "trcUrl": format!("{origin}/1.trc"),
+                }]
+            })
+            .to_string();
+            move |path| {
+                if path.starts_with("/mg/resource") {
+                    http_resp("200 OK", "application/json", resource.as_bytes())
                 } else if path == "/mg.png" {
                     http_resp("200 OK", "image/png", &png)
                 } else if path == "/1.lrc" {
                     http_resp("200 OK", "text/plain", "[00:01.00]原文\r\n".as_bytes())
                 } else {
                     http_resp("200 OK", "text/plain", "[00:01.00]译文\r\n".as_bytes())
-                };
-                stream.write_all(&resp).unwrap();
+                }
             }
         });
-        let mg_track = OnlineTrack::from_info(json!({
-            "source": "mg", "name": "晴天", "singer": "周杰伦", "songmid": "MG2",
-            "copyrightId": "CP2", "types": [{"type": "128k"}],
-        }))
-        .unwrap();
-        let mg_details = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin_mg),
-                &mg_track,
-                Default::default(),
-            ))
-            .unwrap();
-        server_mg.join().unwrap();
         assert_eq!(mg_details.cover.unwrap().dimensions(), (5, 5));
         let mg_lines: Vec<_> =
             mg_details.lyrics.iter().map(|l| (l.time, l.text.as_str())).collect();

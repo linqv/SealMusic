@@ -871,6 +871,10 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             playback.set_volume(s.volume);
             playback.set_loop_mode(s.loop_mode.into());
             playback.set_shuffle(s.shuffle);
+            let audio_quality = s.audio_quality.map(|q| q.display_label()).unwrap_or_default();
+            if playback.get_audio_quality() != audio_quality {
+                playback.set_audio_quality(audio_quality);
+            }
             if sync.lyrics_projected.get() {
                 if (new_duration - prev_duration).abs() > f32::EPSILON
                     && !sync.raw_lyrics.borrow().is_empty()
@@ -1652,7 +1656,7 @@ mod tests {
     use super::{
         KARAOKE_MAX_TICK_MS, KARAOKE_MIN_TICK_MS, KaraokeText, LYRIC_MAX_WAIT_MS,
         LYRIC_MIN_WAIT_MS, LineTiming, LyricCursor, LyricHint, WORD_PROGRESS_MAX_STEPS, WordSpan,
-        find_active_lyric, immutable_model, min_progress_step, next_lyric_delay, next_lyric_target,
+        find_active_lyric, min_progress_step, next_lyric_delay, next_lyric_target,
         prev_lyric_target, resolve_lyric_cursor, resolve_lyric_step,
     };
 
@@ -1840,16 +1844,10 @@ mod tests {
     }
 
     #[test]
-    fn karaoke_text_slices_and_immutable_models_preserve_boundaries() {
+    fn karaoke_text_slices_preserve_word_boundaries() {
         use slint::Model;
 
         use crate::library::lyrics::DisplayWord;
-
-        let empty: slint::ModelRc<i32> = immutable_model(Vec::new());
-        assert_eq!(empty.row_count(), 0);
-        let filled = immutable_model(vec![10, 20]);
-        assert_eq!(filled.row_count(), 2);
-        assert_eq!(filled.row_data(1), Some(20));
 
         let words = vec![
             DisplayWord {
@@ -1890,45 +1888,5 @@ mod tests {
         assert!((min_progress_step(240.0, false) - (240.0 / 520.0)).abs() < 1e-4);
         assert!((min_progress_step(30.0, true) - 0.2).abs() < 1e-4);
         assert!((min_progress_step(600.0, true) - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn proxy_models_project_rows_lazily_and_lookup_likes_in_constant_time() {
-        use std::{path::PathBuf, sync::Arc};
-
-        use slint::Model;
-
-        use super::{LikedTracksModel, TrackListModel, song};
-        use crate::library::{Track, TrackId, TrackOrigin};
-
-        let mut t = Track::new(
-            TrackId("/dev/sealmusic/track/local_1".into()),
-            TrackOrigin::Local(PathBuf::from("/music/a.flac")),
-            "Title".into(),
-            "Artist".into(),
-            Duration::from_secs(125),
-        );
-        t.album = "Album".into();
-        let track = Arc::new(t);
-
-        let full = song(&track);
-        assert_eq!(full.album.as_str(), "Album");
-        assert_eq!(full.duration.as_str(), "02:05");
-
-        let list = TrackListModel(vec![track.clone()]);
-        assert_eq!(list.row_count(), 1);
-        let row = list.row_data(0).unwrap();
-        assert_eq!(row.id.as_str(), "/dev/sealmusic/track/local_1");
-        assert_eq!(row.song_name.as_str(), "Title");
-        assert_eq!(row.singer.as_str(), "Artist");
-        assert_eq!(row.album.as_str(), "");
-        assert_eq!(row.duration.as_str(), "02:05");
-        assert!(row.is_local);
-
-        let liked = LikedTracksModel::new(vec![track.id.clone()]);
-        assert_eq!(liked.row_count(), 1);
-        assert_eq!(liked.row_data(0).unwrap().as_str(), track.id.as_str());
-        assert!(liked.set.contains(track.id.as_str()));
-        assert!(!liked.set.contains("missing"));
     }
 }

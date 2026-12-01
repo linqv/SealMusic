@@ -43,6 +43,7 @@ export global PlaybackGlobal {
     in-out property <LoopMode> loop_mode;
     in-out property <bool> shuffle;
     in-out property <float> volume;
+    in property <string> audio-quality;
 }
 
 // === Group 2: All display & settings state ===
@@ -435,6 +436,7 @@ export component MainWindow inherits Window {
                     shuffle: PlaybackGlobal.shuffle;
                     loop-mode: PlaybackGlobal.loop_mode;
                     volume <=> PlaybackGlobal.volume;
+                    audio-quality: PlaybackGlobal.audio-quality;
                     dismiss => { root.set-now-playing(false); }
                     seek(pos) => { root.change_progress(pos); root.focus(); }
                     toggle-play => { root.toggle_play(); }

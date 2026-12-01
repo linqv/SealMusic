@@ -998,15 +998,6 @@ mod tests {
             assert_eq!(player.get_property::<String>("PlaybackStatus").await.unwrap(), "Stopped");
             assert!(!player.get_property::<bool>("CanSeek").await.unwrap());
 
-            if let Ok(proc_status) = fs::read_to_string("/proc/self/status") {
-                for line in proc_status
-                    .lines()
-                    .filter(|l| l.starts_with("Threads:") || l.starts_with("VmRSS:"))
-                {
-                    println!("mpris_roundtrip {line}");
-                }
-            }
-
             art_path
         });
 

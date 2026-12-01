@@ -673,6 +673,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             return true;
         };
         let status = stream.status();
+        let stream_quality = status.is_ok().then(|| stream.audio_quality()).flatten();
         let embedded = (status.is_ok() && self.pending_local_details.is_none())
             .then(|| stream.take_details())
             .flatten();
@@ -681,6 +682,11 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 self.state.input_seekable = seekable;
                 if let Some(duration) = duration {
                     self.state.duration = duration;
+                }
+                if let Some(quality) = stream_quality {
+                    let fallback_sr = self.player.format().map(|f| f.rate.get());
+                    self.state.audio_quality =
+                        Some(quality.with_fallback_sample_rate(fallback_sr));
                 }
                 if let Some(details) = embedded
                     && let Some(track_id) = self.state.track.as_ref().map(|t| t.id.clone())
@@ -693,6 +699,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 self.online.drop_active_stream();
                 self.clear_sink();
                 self.state.input_seekable = false;
+                self.state.audio_quality = None;
                 self.online_failure(err);
                 false
             }
@@ -847,6 +854,11 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                         ) {
                             self.error(error);
                         }
+                        if let Some(quality) = prepared.audio_quality {
+                            let fallback_sr = self.player.format().map(|f| f.rate.get());
+                            self.state.audio_quality =
+                                Some(quality.with_fallback_sample_rate(fallback_sr));
+                        }
                         self.online.active_stream = prepared.stream.map(|stream| (id, stream));
                         self.sync_stream();
                         let evicted = if p.track.local_path().is_none() {
@@ -939,6 +951,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.state.track = Some(track.clone());
         self.state.status = Status::Paused;
         self.state.deferred = true;
+        self.state.audio_quality = None;
         self.rebuild_order();
         self.details(&track, true);
         true

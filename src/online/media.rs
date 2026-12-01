@@ -235,6 +235,9 @@ mod tests {
         let embedded = decoder.stream.as_ref().unwrap().take_details().unwrap();
         assert_eq!(embedded.cover.unwrap().dimensions(), (2, 3));
         assert_eq!(embedded.lyrics[0].text, "Embedded line");
+        let stream_quality = decoder.stream.as_ref().unwrap().audio_quality().unwrap();
+        assert_eq!(stream_quality.codec, Some(crate::library::metadata::AudioCodec::Flac));
+        assert!(stream_quality.display_label().starts_with("FLAC · "));
     }
 
     // Keep the HTTP response open until the decoder has actually produced audio.
@@ -290,6 +293,10 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(ready.source.next().is_some());
+                assert_eq!(
+                    ready.audio_quality.unwrap().display_label().as_str(),
+                    "WAV · 16bit/8kHz"
+                );
                 let stream = ready.stream.as_ref().unwrap();
                 assert!(!stream.status().unwrap().0);
                 release.send(()).unwrap();

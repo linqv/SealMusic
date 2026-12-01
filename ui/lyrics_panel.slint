@@ -767,6 +767,7 @@ export component NowPlaying inherits Rectangle {
     in property <bool> shuffle;
     in property <LoopMode> loop-mode;
     in-out property <float> volume;
+    in property <string> audio-quality;
     in property <bool> sliding;
     in property <bool> resting-open;
     in property <int> follow-seq;
@@ -794,7 +795,7 @@ export component NowPlaying inherits Rectangle {
         + (root.buffering-with-track ? (root.height >= 600px ? 24px : 20px) : 0px);
     private property <length> art-size: min(
         root.column-width,
-        max(160px, root.height - 40px - root.bottom-padding - 182px - 62px * root.vertical-space - root.title-height)
+        max(160px, root.height - 40px - root.bottom-padding - 185px - 62px * root.vertical-space - root.title-height)
     );
     private property <length> lyric-font-size: root.height >= 720px ? 32px
         : root.height >= 580px ? 26px : 22px;
@@ -1094,14 +1095,46 @@ export component NowPlaying inherits Rectangle {
                     track: root.current-song.id;
                     seek(value) => { root.seek(value); }
                 }
-                HorizontalLayout {
-                    Text {
+                Rectangle {
+                    height: 18px;
+
+                    left-time := Text {
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
                         text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : root.progress-secs);
                         color: Theme.text.with-alpha(0.62);
                         font-size: 11px;
                     }
-                    Rectangle { horizontal-stretch: 1; }
+
+                    if root.audio-quality != "": Rectangle {
+                        property <length> max-center-width: max(
+                            0px,
+                            parent.width - 2 * max(left-time.preferred-width, right-time.preferred-width) - 12px
+                        );
+                        visible: self.max-center-width >= 48px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: min(quality-label.preferred-width + 12px, self.max-center-width);
+                        height: 18px;
+                        border-radius: self.height / 2;
+                        background: Theme.text.with-alpha(0.08);
+
+                        quality-label := Text {
+                            x: 6px;
+                            y: (parent.height - self.height) / 2;
+                            width: max(0px, parent.width - 12px);
+                            text: root.audio-quality;
+                            font-size: 10px;
+                            font-weight: 600;
+                            color: Theme.text.with-alpha(0.72);
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
                     Rectangle {
+                        x: parent.width - self.width;
+                        y: (parent.height - self.height) / 2;
                         width: right-time.preferred-width;
                         height: right-time.preferred-height;
                         accessible-role: button;

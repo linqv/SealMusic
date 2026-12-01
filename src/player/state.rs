@@ -11,7 +11,7 @@ use super::clock::AudioClock;
 use crate::library::{
     SortKey, Track, TrackId,
     lyrics::LyricLine,
-    metadata::{CoverSource, TrackDetails},
+    metadata::{AudioQuality, CoverSource, TrackDetails},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -48,6 +48,7 @@ pub struct PlaybackState {
     pub input_seekable: bool,
     pub cover_source: Option<Arc<CoverSource>>,
     pub lyrics: Arc<[LyricLine]>,
+    pub audio_quality: Option<AudioQuality>,
 }
 
 impl Default for PlaybackState {
@@ -70,6 +71,7 @@ impl Default for PlaybackState {
             input_seekable: true,
             cover_source: None,
             lyrics: Arc::from([]),
+            audio_quality: None,
         }
     }
 }
