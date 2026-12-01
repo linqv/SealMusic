@@ -1,0 +1,45 @@
+import { LoopMode, LyricItem, SongInfo, SortKey } from "types.slint";
+
+// === Group 1: Audio playback engine state ===
+export global PlaybackGlobal {
+    in property <bool> can-seek;
+    in property <float> progress;
+    in property <int> progress_secs;
+    in property <float> duration;
+    in property <bool> paused;
+    in property <LoopMode> loop_mode;
+    in property <bool> shuffle;
+    in-out property <float> volume;
+    in property <string> audio-quality;
+}
+
+// === Group 2: Display & settings state ===
+export global DisplayGlobal {
+    in property <SongInfo> current_song;
+    in property <[LyricItem]> lyrics;
+    in property <int> active_lyric_index: -1;
+    in property <int> active_word_index: -1;
+    in property <float> active_word_progress: 0;
+    in property <string> active_karaoke_prefix;
+    in property <bool> active_karaoke_prefix_space;
+    in property <string> active_karaoke_word;
+    in property <bool> active_karaoke_word_space;
+    in property <string> active_karaoke_suffix;
+    in property <[SongInfo]> playlist;
+    in property <image> album_image;
+    in property <image> ambient_dark_image;
+    in property <image> ambient_light_image;
+    in property <bool> has_ambient_image;
+    in property <string> song_dir;
+
+    in property <SortKey> sort_key;
+    in property <bool> sort_ascending: true;
+    in-out property <string> lang;
+    in-out property <bool> light_ui;
+    in-out property <bool> follow_system_theme;
+    in property <[SongInfo]> library_songs;
+    in property <[SongInfo]> search_results;
+    in-out property <string> search_query;
+    in property <string> app-font-family;
+    in-out property <length> gallery_viewport_y: 0px;
+}

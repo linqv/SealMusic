@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, RwLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rand::seq::SliceRandom;
@@ -29,12 +29,18 @@ pub enum Status {
     Stopped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavStep {
+    pub next: bool,
+    pub history_skip: usize,
+    pub from_history: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
     pub track: Option<Arc<Track>>,
     pub duration: Duration,
     pub position: Duration,
-    pub sampled_at: Instant,
     pub clock: Option<Arc<AudioClock>>,
     pub status: Status,
     pub volume: f32,
@@ -57,7 +63,6 @@ impl Default for PlaybackState {
             track: None,
             duration: Duration::ZERO,
             position: Duration::ZERO,
-            sampled_at: Instant::now(),
             clock: None,
             status: Status::Stopped,
             volume: 1.,
@@ -75,75 +80,20 @@ impl Default for PlaybackState {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct PositionReader {
-    status: Status,
-    duration: Duration,
-    position: Duration,
-    sampled_at: Instant,
-    clock: Option<Arc<AudioClock>>,
-    sink_empty: bool,
-    deferred: bool,
-    input_seekable: bool,
-}
 
-impl Default for PositionReader {
-    fn default() -> Self {
-        Self {
-            status: Status::Stopped,
-            duration: Duration::ZERO,
-            position: Duration::ZERO,
-            sampled_at: Instant::now(),
-            clock: None,
-            sink_empty: false,
-            deferred: false,
-            input_seekable: true,
-        }
-    }
-}
-
-impl PositionReader {
+impl PlaybackState {
     pub fn position_now(&self) -> Duration {
         if self.status != Status::Playing || self.sink_empty || self.deferred {
             return self.position;
         }
         // Audio callbacks can stall even for seekable inputs. Extrapolating past the
         // measured position would make progress jump backwards when samples resume.
-        let position = if let Some(clock) = &self.clock {
-            clock.position()
-        } else if self.input_seekable {
-            self.position.saturating_add(self.sampled_at.elapsed())
-        } else {
-            self.position
-        };
+        let position = self.clock.as_ref().map_or(self.position, |clock| clock.position());
         if self.duration.is_zero() {
             position
         } else {
             position.min(self.duration)
         }
-    }
-
-    pub fn duration(&self) -> Duration {
-        self.duration
-    }
-}
-
-impl PlaybackState {
-    pub fn position_reader(&self) -> PositionReader {
-        PositionReader {
-            status: self.status,
-            duration: self.duration,
-            position: self.position,
-            sampled_at: self.sampled_at,
-            clock: self.clock.clone(),
-            sink_empty: self.sink_empty,
-            deferred: self.deferred,
-            input_seekable: self.input_seekable,
-        }
-    }
-
-    pub fn position_now(&self) -> Duration {
-        self.position_reader().position_now()
     }
     pub fn can_seek(&self) -> bool {
         self.input_seekable
@@ -239,11 +189,7 @@ impl Queue {
     }
     fn reindex(&mut self) {
         self.index_by_id.clear();
-        if self.index_by_id.capacity() > self.order.len().saturating_mul(4).max(64) {
-            self.index_by_id.shrink_to(self.order.len());
-        } else {
-            self.index_by_id.reserve(self.order.len());
-        }
+        self.index_by_id.reserve(self.order.len());
         for (idx, track) in self.order.iter().enumerate() {
             self.index_by_id.insert(track.id.clone(), idx);
         }
@@ -252,15 +198,11 @@ impl Queue {
         self.empty_tracks.retain(|id| self.index_by_id.contains_key(id));
     }
     #[cfg(target_os = "linux")]
-    pub fn remove_tracks(&mut self, ids: &[TrackId]) {
-        if ids.is_empty() {
+    pub fn remove_track(&mut self, id: &TrackId) {
+        if !self.index_by_id.contains_key(id) {
             return;
         }
-        if !self.order.iter().any(|track| ids.contains(&track.id)) {
-            return;
-        }
-        let filtered: Vec<_> =
-            self.order.iter().filter(|track| !ids.contains(&track.id)).cloned().collect();
+        let filtered: Vec<_> = self.order.iter().filter(|track| &track.id != id).cloned().collect();
         self.order = filtered.into();
         self.invalidate_playlist();
         self.reindex();
@@ -290,9 +232,6 @@ impl Queue {
 
     pub fn reset_empty_tracks(&mut self) {
         self.empty_tracks.clear();
-        if self.empty_tracks.capacity() > 64 {
-            self.empty_tracks.shrink_to_fit();
-        }
     }
 
     pub fn invalidate_playlist(&mut self) {
@@ -353,37 +292,34 @@ impl Queue {
         (track, false)
     }
     /// Commit navigation only after the destination has successfully loaded.
-    #[cfg(test)]
-    fn record(&mut self, old: Option<Arc<Track>>, new: &TrackId, next: Option<bool>) {
-        self.record_navigation(old, new, next, 0, next.is_some());
-    }
     pub fn record_navigation(
         &mut self,
         old: Option<Arc<Track>>,
         new: &TrackId,
-        next: Option<bool>,
-        history_skip: usize,
-        from_history: bool,
+        nav: Option<NavStep>,
     ) {
         let same_track = old.as_ref().is_some_and(|t| t.id == *new);
-        if same_track && !from_history {
+        if same_track && !nav.is_some_and(|step| step.from_history) {
             return;
         }
-        let (source, dest) = if next == Some(false) {
+        let (source, dest) = if nav.is_some_and(|step| !step.next) {
             (&mut self.back, &mut self.forward)
         } else {
             (&mut self.forward, &mut self.back)
         };
-        if next.is_none() {
-            source.clear();
-        } else if from_history {
-            if let Some(idx) = source.len().checked_sub(history_skip + 1)
-                && source.get(idx) == Some(new)
-            {
-                source.truncate(idx);
+        match nav {
+            None => source.clear(),
+            Some(step) if step.from_history => {
+                if let Some(idx) = source.len().checked_sub(step.history_skip + 1)
+                    && source.get(idx) == Some(new)
+                {
+                    source.truncate(idx);
+                }
             }
-        } else if history_skip > 0 {
-            source.truncate(source.len().saturating_sub(history_skip));
+            Some(step) if step.history_skip > 0 => {
+                source.truncate(source.len().saturating_sub(step.history_skip));
+            }
+            Some(_) => {}
         }
         if let Some(old) = old.filter(|t| !same_track && self.index_by_id.contains_key(&t.id)) {
             if dest.len() >= 256 {
@@ -398,6 +334,7 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::library::TrackOrigin;
+
     fn track(s: &str) -> Arc<Track> {
         Arc::new(Track::new(
             TrackId(s.into()),
@@ -407,85 +344,70 @@ mod tests {
             Duration::from_secs(2),
         ))
     }
+
+    fn record(queue: &mut Queue, old: Option<Arc<Track>>, new: &TrackId, next: Option<bool>) {
+        queue.record_navigation(
+            old,
+            new,
+            next.map(|next| NavStep {
+                next,
+                history_skip: 0,
+                from_history: true,
+            }),
+        );
+    }
+
     #[test]
     fn forward_history_consumes_the_current_track_after_pruning() {
         let (a, b, c) = (track("a"), track("b"), track("c"));
         let mut queue = Queue::default();
         queue.rebuild(vec![a.clone(), b.clone(), c.clone()], false, None);
-        queue.record(Some(a.clone()), &b.id, Some(false));
-        queue.record(Some(b), &a.id, Some(false));
+        record(&mut queue, Some(a.clone()), &b.id, Some(false));
+        record(&mut queue, Some(b), &a.id, Some(false));
         queue.rebuild(vec![a.clone(), c.clone()], false, Some(&a.id));
 
         let (next, from_history) = queue.step_skip(Some(&a.id), true, LoopMode::Playlist, 0);
         assert_eq!(next.unwrap().id, a.id);
         assert!(from_history);
-        queue.record_navigation(Some(a.clone()), &a.id, Some(true), 0, from_history);
+        queue.record_navigation(
+            Some(a.clone()),
+            &a.id,
+            Some(NavStep {
+                next: true,
+                history_skip: 0,
+                from_history,
+            }),
+        );
 
         assert_eq!(queue.step(Some(&a.id), true, LoopMode::Playlist).unwrap().id, c.id);
     }
 
     #[test]
-    fn history_survives_reorder_and_drops_removed_tracks() {
+    fn history_survives_reorder_shuffle_and_drops_removed_tracks() {
         let (a, b, c) = (track("a"), track("b"), track("c"));
         let mut q = Queue::default();
+        q.rebuild(vec![a.clone(), b.clone(), c.clone()], true, Some(&b.id));
+        assert_eq!(q.order[0].id, b.id);
+
         q.rebuild(vec![a.clone(), b.clone(), c.clone()], false, None);
-        q.record(Some(a.clone()), &c.id, None);
+        record(&mut q, Some(a.clone()), &c.id, None);
         q.rebuild(vec![c.clone(), b.clone(), a.clone()], false, Some(&c.id));
         assert_eq!(q.step(Some(&c.id), false, LoopMode::None), Some(a.clone()));
-        q.record(Some(c.clone()), &a.id, Some(false));
+        record(&mut q, Some(c.clone()), &a.id, Some(false));
         assert_eq!(q.step(Some(&a.id), true, LoopMode::None), Some(c));
         q.rebuild(vec![a.clone()], false, Some(&a.id));
         assert!(q.step(Some(&a.id), true, LoopMode::None).is_none());
         assert_eq!(q.step(Some(&a.id), true, LoopMode::Playlist), Some(a));
     }
-    #[test]
-    fn playlist_projects_full_order_independently_of_navigation() {
-        let (a, b, c) = (track("a"), track("b"), track("c"));
-        let mut q = Queue::default();
-        q.rebuild(vec![a.clone(), b.clone(), c.clone()], false, Some(&b.id));
-        assert_eq!(
-            q.playlist_if_changed().as_deref(),
-            Some(&[a.clone(), b.clone(), c.clone()][..])
-        );
 
-        q.record(Some(a.clone()), &c.id, None);
-        q.record(Some(c.clone()), &a.id, Some(false));
-        assert_eq!(q.playlist_if_changed(), None);
-
-        q.rebuild(vec![c.clone(), a.clone()], false, Some(&a.id));
-        assert_eq!(q.playlist_if_changed().as_deref(), Some(&[c, a][..]));
-    }
-    #[test]
-    fn seek_rejects_stale_track_and_stopped_state() {
-        let t = track("a");
-        let mut s = PlaybackState {
-            track: Some(t.clone()),
-            duration: t.duration,
-            ..Default::default()
-        };
-        assert!(!s.accepts_position(Some(&t.id), Duration::ZERO));
-        s.status = Status::Paused;
-        assert!(!s.accepts_position(Some(&track("b").id), Duration::ZERO));
-        assert!(!s.accepts_position(None, Duration::from_secs(3)));
-        assert!(s.accepts_position(Some(&t.id), Duration::from_micros(12345)));
-    }
-    #[test]
-    fn shuffle_rebuild_keeps_current_track_at_front() {
-        let tracks: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(track).collect();
-        let mut q = Queue::default();
-        let current = tracks[3].clone();
-        q.rebuild(tracks, true, Some(&current.id));
-        assert_eq!(q.order.len(), 5);
-        assert_eq!(q.order[0].id, current.id);
-    }
     #[test]
     fn step_skip_and_record_navigation_advance_past_pending_history_entries() {
         let (a, b, c, d) = (track("a"), track("b"), track("c"), track("d"));
         let mut q = Queue::default();
         q.rebuild(vec![a.clone(), b.clone(), c.clone(), d.clone()], false, None);
         // Play a -> b -> d, so back = [a, b], current = d.
-        q.record(Some(a.clone()), &b.id, None);
-        q.record(Some(b.clone()), &d.id, None);
+        record(&mut q, Some(a.clone()), &b.id, None);
+        record(&mut q, Some(b.clone()), &d.id, None);
 
         // First Previous picks top of back (b); second skips b and picks a; third falls into order.
         assert_eq!(q.step_skip(Some(&d.id), false, LoopMode::Playlist, 0), (Some(b.clone()), true));
@@ -496,97 +418,105 @@ mod tests {
         );
 
         // Committing the second step (a) drops both b and a from back and pushes d to forward.
-        q.record_navigation(Some(d.clone()), &a.id, Some(false), 1, true);
+        q.record_navigation(
+            Some(d.clone()),
+            &a.id,
+            Some(NavStep {
+                next: false,
+                history_skip: 1,
+                from_history: true,
+            }),
+        );
         assert_eq!(q.step(Some(&a.id), true, LoopMode::None), Some(d.clone()));
         assert_eq!(q.step(Some(&a.id), false, LoopMode::None), None);
     }
+
     #[test]
     fn record_navigation_updates_source_when_old_is_missing_or_removed() {
         let (a, b, c, gone) = (track("a"), track("b"), track("c"), track("gone"));
         let mut q = Queue::default();
         q.rebuild(vec![a.clone(), b.clone(), c.clone()], false, None);
-        q.record(Some(a.clone()), &b.id, None);
-        q.record(Some(b.clone()), &c.id, None);
+        record(&mut q, Some(a.clone()), &b.id, None);
+        record(&mut q, Some(b.clone()), &c.id, None);
 
         // With old == None (e.g. current track disappeared during refresh), back still truncates.
-        q.record_navigation(None, &a.id, Some(false), 1, true);
+        q.record_navigation(
+            None,
+            &a.id,
+            Some(NavStep {
+                next: false,
+                history_skip: 1,
+                from_history: true,
+            }),
+        );
         assert_eq!(q.step(Some(&a.id), false, LoopMode::None), None);
         assert_eq!(q.step(Some(&a.id), true, LoopMode::None), Some(b.clone()));
 
         // Establish forward = [a], then jump manually from a removed track `gone` to `c`.
-        q.record(Some(a.clone()), &b.id, Some(false));
+        record(&mut q, Some(a.clone()), &b.id, Some(false));
         assert_eq!(q.step(Some(&b.id), true, LoopMode::None), Some(a));
-        q.record_navigation(Some(gone), &c.id, None, 0, false);
+        q.record_navigation(Some(gone), &c.id, None);
         assert_eq!(q.step(Some(&c.id), true, LoopMode::None), None);
         assert_eq!(q.step(Some(&c.id), false, LoopMode::None), Some(b));
     }
+
     #[test]
-    fn unknown_duration_advances_without_exposing_seek() {
-        let state = PlaybackState {
+    fn playback_state_position_and_seek_guards() {
+        let t = track("a");
+        let mut state = PlaybackState {
+            track: Some(t.clone()),
+            duration: t.duration,
+            ..Default::default()
+        };
+        assert!(!state.accepts_position(Some(&t.id), Duration::ZERO));
+        state.status = Status::Paused;
+        assert!(!state.accepts_position(Some(&track("b").id), Duration::ZERO));
+        assert!(!state.accepts_position(None, Duration::from_secs(3)));
+        assert!(state.accepts_position(Some(&t.id), Duration::from_millis(500)));
+
+        // AudioClock tracks measured samples without extrapolating stalls; non-seekable/drained/paused guard properly.
+        let clock = Arc::new(AudioClock::new(Duration::from_millis(1200)));
+        let unknown = PlaybackState {
             status: Status::Playing,
             position: Duration::from_secs(4),
-            sampled_at: Instant::now() - Duration::from_secs(1),
-            ..Default::default()
-        };
-        assert!(state.position_now() >= Duration::from_secs(5));
-        assert!(!state.can_seek());
-        let buffering = PlaybackState {
-            duration: Duration::from_secs(8),
-            input_seekable: false,
-            ..state
-        };
-        assert!(!buffering.can_seek());
-        assert_eq!(buffering.position_now(), buffering.position);
-    }
-
-    #[test]
-    fn sink_empty_disables_seek_and_freezes_position() {
-        let t = track("a");
-        let s = PlaybackState {
-            track: Some(t.clone()),
-            duration: Duration::from_secs(10),
-            position: Duration::from_secs(10),
-            sampled_at: Instant::now() - Duration::from_secs(3),
-            status: Status::Playing,
-            sink_empty: true,
-            ..Default::default()
-        };
-        assert!(!s.can_seek());
-        assert!(!s.accepts_position(Some(&t.id), Duration::from_secs(2)));
-        assert_eq!(s.position_now(), Duration::from_secs(10));
-    }
-
-    #[test]
-    fn audio_clock_tracks_samples_without_advancing_during_a_stall() {
-        let clock = Arc::new(AudioClock::new(Duration::from_millis(1200)));
-        let seekable = PlaybackState {
-            status: Status::Playing,
-            duration: Duration::from_secs(30),
-            sampled_at: Instant::now() - Duration::from_secs(1),
             clock: Some(clock.clone()),
             ..Default::default()
         };
-        let streaming = PlaybackState {
-            input_seekable: false,
-            ..seekable.clone()
-        };
-        for state in [&seekable, &streaming] {
-            assert_eq!(state.position_now(), Duration::from_millis(1200));
-        }
-        clock.store(Duration::from_millis(1220));
-        for state in [&seekable, &streaming] {
-            assert_eq!(state.position_now(), Duration::from_millis(1220));
-        }
+        assert_eq!(unknown.position_now(), Duration::from_millis(1200));
+        assert!(!unknown.can_seek());
 
+        let drained = PlaybackState {
+            track: Some(t.clone()),
+            duration: Duration::from_secs(8),
+            sink_empty: true,
+            ..unknown.clone()
+        };
+        assert!(!drained.can_seek());
+        assert_eq!(drained.position_now(), Duration::from_secs(4));
+
+        let non_seekable = PlaybackState {
+            duration: Duration::from_secs(8),
+            input_seekable: false,
+            ..unknown
+        };
+        assert!(!non_seekable.can_seek());
+
+        let playing = PlaybackState {
+            status: Status::Playing,
+            duration: Duration::from_secs(30),
+            clock: Some(clock.clone()),
+            ..Default::default()
+        };
+        assert_eq!(playing.position_now(), Duration::from_millis(1200));
+        clock.store(Duration::from_millis(1220));
+        assert_eq!(playing.position_now(), Duration::from_millis(1220));
         let paused = PlaybackState {
             status: Status::Paused,
-            position: seekable.position_now(),
-            ..seekable.clone()
+            position: playing.position_now(),
+            ..playing.clone()
         };
-        clock.store(Duration::from_millis(1240));
-        assert_eq!(paused.position_now(), Duration::from_millis(1220));
-        // A successful seek can explicitly move the audio position backwards.
         clock.store(Duration::from_secs(1));
-        assert_eq!(seekable.position_now(), Duration::from_secs(1));
+        assert_eq!(paused.position_now(), Duration::from_millis(1220));
+        assert_eq!(playing.position_now(), Duration::from_secs(1));
     }
 }

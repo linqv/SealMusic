@@ -1,18 +1,8 @@
 import { OnlineGlobal, SelectOption } from "online.slint";
+import { DisplayGlobal } from "state.slint";
 import { Theme } from "theme.slint";
 import { Palette } from "std-widgets.slint";
 import { Icon, IconDisplay, IconSet } from "@lucide";
-
-struct SelectMenuState {
-    id: int,
-    x: length,
-    top: length,
-    bottom: length,
-    width: length,
-    options: [SelectOption],
-    current-value: string,
-    unnamed-label: string,
-}
 
 component SettingsSectionHeader inherits HorizontalLayout {
     in property <string> text;
@@ -38,6 +28,19 @@ component SettingsCard inherits Rectangle {
     }
 }
 
+component SettingsSection inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+
+    SettingsSectionHeader {
+        text: root.title;
+    }
+
+    SettingsCard {
+        @children
+    }
+}
+
 component SettingsDivider inherits Rectangle {
     height: 1px;
 
@@ -52,6 +55,7 @@ component SettingsDivider inherits Rectangle {
 component SettingsRowLabel inherits VerticalLayout {
     in property <string> title;
     in property <string> description;
+    in property <bool> elide-description;
 
     horizontal-stretch: 1;
     min-width: 0px;
@@ -66,20 +70,91 @@ component SettingsRowLabel inherits VerticalLayout {
         wrap: word-wrap;
     }
 
-    if root.description != "": Text {
+    if root.description != "" && !root.elide-description: Text {
         text: root.description;
         font-size: 12px;
         color: Theme.is-dark ? Theme.text.with-alpha(0.65) : Theme.text.with-alpha(0.58);
         wrap: word-wrap;
     }
+
+    if root.description != "" && root.elide-description: Rectangle {
+        height: elided-desc.preferred-height;
+
+        elided-desc := Text {
+            width: 100%;
+            text: root.description;
+            font-size: 12px;
+            color: Theme.is-dark ? Theme.text.with-alpha(0.65) : Theme.text.with-alpha(0.58);
+            overflow: elide;
+        }
+
+        Tooltip {
+            VerticalLayout {
+                padding: 6px;
+                Text {
+                    text: root.description;
+                    color: Theme.text;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}
+
+component SettingsRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> elide-description;
+
+    padding-left: 20px;
+    padding-right: 20px;
+    padding-top: 16px;
+    padding-bottom: 16px;
+    spacing: 24px;
+
+    SettingsRowLabel {
+        title: root.title;
+        description: root.description;
+        elide-description: root.elide-description;
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 0;
+        alignment: center;
+        @children
+    }
 }
 
 component SettingsSelect inherits Rectangle {
+    in property <[SelectOption]> options;
+    in property <string> current-value;
     in property <string> current-label;
+    in property <string> unnamed-label;
     in property <bool> enabled: true;
     in property <string> accessible-name;
-    in property <bool> menu-open: false;
-    callback open-requested(int, length, length, length, length);
+    in property <length> viewport-top;
+    in property <length> viewport-bottom;
+    callback selected(string);
+
+    private property <int> highlighted-index: -1;
+    private property <bool> open-above;
+    private property <length> item-height: 34px;
+    private property <length> item-spacing: 2px;
+    private property <length> options-height: root.options.length * root.item-height
+        + max(0, root.options.length - 1) * root.item-spacing;
+    private property <length> popup-height:
+        min(root.options-height, 8 * root.item-height + 7 * root.item-spacing) + 10px;
+
+    function open(highlight: int) {
+        if !root.enabled {
+            return;
+        }
+        root.highlighted-index = highlight;
+        root.open-above = root.viewport-bottom > root.viewport-top
+            && (root.absolute-position.y + root.height + 6px + root.popup-height > root.viewport-bottom)
+            && (root.absolute-position.y - root.viewport-top >= root.popup-height + 6px);
+        menu.show();
+    }
 
     width: 192px;
     height: 36px;
@@ -91,10 +166,10 @@ component SettingsSelect inherits Rectangle {
         ? (Theme.is-dark ? Theme.hover.with-alpha(0.35) : Theme.panel.with-alpha(0.6))
         : trigger-touch.pressed
             ? Theme.press
-            : trigger-touch.has-hover || root.menu-open
+            : trigger-touch.has-hover || menu.is-open
                 ? Theme.hover
                 : (Theme.is-dark ? Theme.hover.with-alpha(0.65) : Theme.panel);
-    border-color: root.menu-open || trigger-focus.has-focus
+    border-color: menu.is-open || trigger-focus.has-focus
         ? Theme.accent
         : trigger-touch.has-hover && root.enabled
             ? (Theme.is-dark ? Theme.border.with-alpha(0.85) : Theme.text.with-alpha(0.28))
@@ -107,12 +182,8 @@ component SettingsSelect inherits Rectangle {
     accessible-label: root.accessible-name;
     accessible-value: root.current-label;
     accessible-expandable: true;
-    accessible-expanded: root.menu-open;
-    accessible-action-expand => {
-        if root.enabled {
-            root.open-requested(-1, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
-        }
-    }
+    accessible-expanded: menu.is-open;
+    accessible-action-expand => { root.open(-1); }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -132,9 +203,7 @@ component SettingsSelect inherits Rectangle {
         Rectangle {
             width: 16px;
             IconDisplay {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                icon: root.menu-open ? IconSet.ChevronUp : IconSet.ChevronDown;
+                icon: menu.is-open ? IconSet.ChevronUp : IconSet.ChevronDown;
                 size: 15px;
                 stroke: root.enabled ? Theme.text.with-alpha(0.65) : Theme.text.with-alpha(0.35);
                 stroke-width: 1.8;
@@ -145,9 +214,7 @@ component SettingsSelect inherits Rectangle {
     trigger-touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => {
-            root.open-requested(-1, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
-        }
+        clicked => { root.open(-1); }
     }
 
     trigger-focus := FocusScope {
@@ -156,10 +223,151 @@ component SettingsSelect inherits Rectangle {
         enabled: root.enabled;
         key-pressed(event) => {
             if event.text == Key.Return || event.text == Key.Space || event.text == Key.DownArrow {
-                root.open-requested(0, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                root.open(0);
                 return accept;
             }
             return reject;
+        }
+    }
+
+    menu := PopupWindow {
+        x: 0px;
+        y: root.open-above ? -self.height - 6px : root.height + 6px;
+        width: root.width;
+        height: root.popup-height;
+        close-policy: close-on-click-outside;
+        forward-focus: menu-focus;
+
+        menu-focus := FocusScope {
+            function reveal-highlighted-option() {
+                let top = root.highlighted-index * (root.item-height + root.item-spacing);
+                menu-items.content-y = menu-items.content-y.clamp(
+                    -top, menu-items.height - top - root.item-height);
+            }
+
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    menu.close();
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    if root.options.length > 0 {
+                        root.highlighted-index = root.highlighted-index < 0
+                            ? 0
+                            : min(root.highlighted-index + 1, root.options.length - 1);
+                        self.reveal-highlighted-option();
+                    }
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    if root.options.length > 0 {
+                        root.highlighted-index = root.highlighted-index < 0
+                            ? root.options.length - 1
+                            : max(root.highlighted-index - 1, 0);
+                        self.reveal-highlighted-option();
+                    }
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == Key.Space {
+                    if root.highlighted-index >= 0 && root.highlighted-index < root.options.length {
+                        root.selected(root.options[root.highlighted-index].value);
+                    }
+                    menu.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 10px;
+                background: Theme.is-dark ? Theme.panel : Theme.surface;
+                border-width: 1px;
+                border-color: Theme.is-dark ? Theme.border.with-alpha(0.7) : Theme.border;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: Theme.is-dark ? #00000060 : #0000001a;
+
+                menu-items := Flickable {
+                    x: 5px;
+                    y: 5px;
+                    width: parent.width - 10px;
+                    height: parent.height - 10px;
+                    content-width: self.width;
+                    content-height: root.options-height;
+                    interactive: root.options-height > self.height;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: menu-items.width;
+                        height: root.options-height;
+                        spacing: root.item-spacing;
+
+                        for opt[idx] in root.options: Rectangle {
+                            property <bool> is-current: opt.value == root.current-value;
+                            property <bool> is-active: item-touch.has-hover || idx == root.highlighted-index;
+                            property <string> item-label: opt.label == "" ? root.unnamed-label : opt.label;
+
+                            height: root.item-height;
+                            border-radius: 6px;
+                            background: item-touch.pressed
+                                ? Theme.press
+                                : is-active
+                                    ? Theme.hover
+                                    : is-current
+                                        ? Theme.hover.with-alpha(0.5)
+                                        : transparent;
+                            animate background { duration: 100ms; }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: item-label;
+                                    font-size: 13px;
+                                    font-weight: is-current ? 600 : 400;
+                                    color: is-current ? Theme.accent : Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+
+                                if is-current: Rectangle {
+                                    width: 16px;
+                                    IconDisplay {
+                                        icon: IconSet.Check;
+                                        size: 14px;
+                                        stroke: Theme.accent;
+                                        stroke-width: 2.2;
+                                    }
+                                }
+                            }
+
+                            item-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                accessible-role: list-item;
+                                accessible-label: item-label;
+                                accessible-item-selectable: true;
+                                accessible-item-selected: is-current;
+                                accessible-item-index: idx;
+                                accessible-action-default => {
+                                    root.selected(opt.value);
+                                    menu.close();
+                                }
+                                clicked => {
+                                    root.selected(opt.value);
+                                    menu.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -281,8 +489,6 @@ component SettingsButton inherits Rectangle {
         if root.has-icon: Rectangle {
             width: 15px;
             IconDisplay {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
                 icon: root.icon;
                 size: 15px;
                 stroke: root.enabled ? Theme.text.with-alpha(0.72) : Theme.text.with-alpha(0.4);
@@ -340,26 +546,14 @@ component ImportedSourceRow inherits Rectangle {
     accessible-expanded: root.expanded;
     accessible-action-default => { root.clicked(); }
 
-    content := HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 20px;
-        padding-top: 16px;
-        padding-bottom: 16px;
-        spacing: 24px;
+    content := SettingsRow {
+        title: root.title;
 
-        SettingsRowLabel {
-            title: root.title;
-        }
-
-        VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            IconDisplay {
-                icon: root.expanded ? IconSet.ChevronUp : IconSet.ChevronDown;
-                size: 16px;
-                stroke: Theme.text.with-alpha(0.65);
-                stroke-width: 1.8;
-            }
+        IconDisplay {
+            icon: root.expanded ? IconSet.ChevronUp : IconSet.ChevronDown;
+            size: 16px;
+            stroke: Theme.text.with-alpha(0.65);
+            stroke-width: 1.8;
         }
     }
 
@@ -382,15 +576,10 @@ component ImportedSourceRow inherits Rectangle {
 }
 
 export component SettingsPanel inherits Rectangle {
-    in-out property <string> song_dir;
-    in-out property <string> lang;
-    in-out property <bool> follow_system_theme;
-    in-out property <bool> light_ui;
-    in-out property <bool> cover_recoloring: true;
+    in property <string> version;
     callback set_lang(string);
     callback set_follow_system_theme(bool);
     callback set_light_theme(bool);
-    in property <string> version;
     callback open-upstream();
     callback select_song_dir();
 
@@ -399,52 +588,6 @@ export component SettingsPanel inherits Rectangle {
     private property <bool> managing-sources;
     private property <bool> has-sources: OnlineGlobal.scripts.length > 0;
     private property <SelectOption> pending-removal;
-
-    private property <SelectMenuState> menu-state;
-    private property <int> menu-highlighted-index: -1;
-    private property <length> menu-item-height: 34px;
-    private property <length> menu-item-spacing: 2px;
-    private property <length> menu-options-height: root.menu-state.options.length * root.menu-item-height
-        + max(0, root.menu-state.options.length - 1) * root.menu-item-spacing;
-    private property <length> menu-popup-height: min(root.menu-options-height, 8 * root.menu-item-height + 7 * root.menu-item-spacing) + 10px;
-    private property <bool> menu-open-above: root.height > 0px
-        && (root.menu-state.bottom + 6px + root.menu-popup-height > root.height)
-        && (root.menu-state.top >= root.menu-popup-height + 6px);
-
-    function open-select-menu(highlight: int) {
-        root.menu-highlighted-index = highlight;
-        select-menu.show();
-    }
-
-    function apply-select-option(id: int, value: string) {
-        if id == 1 {
-            OnlineGlobal.select-script(value);
-        } else if id == 2 {
-            OnlineGlobal.quality = value;
-            OnlineGlobal.set-quality(value);
-        } else if id == 3 {
-            if OnlineGlobal.search-source != value {
-                OnlineGlobal.search-source = value;
-                OnlineGlobal.cancel-catalog();
-            }
-        } else if id == 4 {
-            if value == "system" {
-                root.follow_system_theme = true;
-                root.set_follow_system_theme(true);
-            } else if value == "light" {
-                root.follow_system_theme = false;
-                root.set_light_theme(true);
-                root.set_follow_system_theme(false);
-            } else {
-                root.follow_system_theme = false;
-                root.set_light_theme(false);
-                root.set_follow_system_theme(false);
-            }
-        } else if id == 5 {
-            root.lang = value;
-            root.set_lang(value);
-        }
-    }
 
     changed has-sources => {
         if !root.has-sources {
@@ -478,411 +621,199 @@ export component SettingsPanel inherits Rectangle {
                 color: Theme.text;
             }
 
-            // --- Playback Section ---
-            VerticalLayout {
-                spacing: 8px;
+            SettingsSection {
+                title: @tr("Playback");
 
-                SettingsSectionHeader {
-                    text: @tr("Playback");
+                SettingsRow {
+                    title: @tr("Music directory");
+                    description: DisplayGlobal.song_dir;
+                    elide-description: true;
+
+                    SettingsButton {
+                        text: @tr("Browse...");
+                        has-icon: true;
+                        icon: IconSet.FolderOpen;
+                        clicked => { root.select_song_dir(); }
+                    }
+                }
+            }
+
+            if OnlineGlobal.available: SettingsSection {
+                title: @tr("Online");
+
+                SettingsRow {
+                    title: @tr("LX music source");
+                    description: root.has-sources
+                        ? ""
+                        : @tr("Import a custom JS script for online playback.");
+
+                    SettingsSelect {
+                        accessible-name: @tr("LX music source");
+                        viewport-top: root.absolute-position.y;
+                        viewport-bottom: root.absolute-position.y + root.height;
+                        options: OnlineGlobal.scripts;
+                        current-value: OnlineGlobal.active-script;
+                        unnamed-label: root.unnamed-script-label;
+                        current-label: OnlineGlobal.importing ? @tr("Initializing…")
+                            : OnlineGlobal.active-script == "" ? @tr("No source selected")
+                            : OnlineGlobal.active-script-name == "" ? root.unnamed-script-label
+                            : OnlineGlobal.active-script-name;
+                        enabled: !OnlineGlobal.importing && OnlineGlobal.scripts.length > 0;
+                        selected(value) => { OnlineGlobal.select-script(value); }
+                    }
                 }
 
-                SettingsCard {
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
+                if OnlineGlobal.active-script != "": SettingsDivider {}
 
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            alignment: center;
-                            spacing: 4px;
+                if OnlineGlobal.active-script != "": SettingsRow {
+                    title: @tr("Enabled");
+                    description: @tr("Resolve and stream online tracks with the imported source.");
 
-                            Text {
-                                text: @tr("Music directory");
-                                font-size: 14px;
-                                font-weight: 500;
-                                color: Theme.text;
-                                wrap: word-wrap;
-                            }
+                    SettingsSwitch {
+                        checked <=> OnlineGlobal.enabled;
+                        enabled: !OnlineGlobal.importing;
+                        accessible-name: @tr("Enabled");
+                        toggled => { OnlineGlobal.enable-script(self.checked); }
+                    }
+                }
 
-                            if root.song_dir != "": Rectangle {
-                                height: elided-desc.preferred-height;
+                SettingsDivider {}
 
-                                elided-desc := Text {
-                                    width: 100%;
-                                    text: root.song_dir;
-                                    font-size: 12px;
-                                    color: Theme.is-dark ? Theme.text.with-alpha(0.65) : Theme.text.with-alpha(0.58);
-                                    overflow: elide;
-                                }
+                SettingsRow {
+                    title: @tr("Preferred audio quality");
+                    description: @tr("Used first when playing online tracks; switches automatically if unavailable.");
 
-                                Tooltip {
-                                    VerticalLayout {
-                                        padding: 6px;
-                                        Text {
-                                            text: root.song_dir;
-                                            color: Theme.text;
-                                            font-size: 12px;
-                                        }
-                                    }
-                                }
-                            }
+                    SettingsSelect {
+                        accessible-name: @tr("Preferred audio quality");
+                        viewport-top: root.absolute-position.y;
+                        viewport-bottom: root.absolute-position.y + root.height;
+                        options: [
+                            { value: "128k", label: OnlineGlobal.quality-name("128k") },
+                            { value: "320k", label: OnlineGlobal.quality-name("320k") },
+                            { value: "flac", label: OnlineGlobal.quality-name("flac") },
+                            { value: "flac24bit", label: OnlineGlobal.quality-name("flac24bit") },
+                        ];
+                        current-value: OnlineGlobal.quality;
+                        current-label: OnlineGlobal.quality-name(OnlineGlobal.quality);
+                        selected(value) => {
+                            OnlineGlobal.quality = value;
+                            OnlineGlobal.set-quality(value);
                         }
+                    }
+                }
 
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
+                SettingsDivider {}
 
-                            SettingsButton {
-                                text: @tr("Browse...");
-                                has-icon: true;
-                                icon: IconSet.FolderOpen;
-                                clicked => { root.select_song_dir(); }
+                SettingsRow {
+                    title: @tr("Online search source");
+                    description: @tr("Default platform used when searching online catalogs.");
+
+                    SettingsSelect {
+                        accessible-name: @tr("Online search source");
+                        viewport-top: root.absolute-position.y;
+                        viewport-bottom: root.absolute-position.y + root.height;
+                        options: [
+                            { value: "kw", label: OnlineGlobal.source-name("kw") },
+                            { value: "kg", label: OnlineGlobal.source-name("kg") },
+                            { value: "tx", label: OnlineGlobal.source-name("tx") },
+                            { value: "wy", label: OnlineGlobal.source-name("wy") },
+                            { value: "mg", label: OnlineGlobal.source-name("mg") },
+                            { value: "all", label: OnlineGlobal.source-name("all") },
+                        ];
+                        current-value: OnlineGlobal.search-source;
+                        current-label: OnlineGlobal.source-name(OnlineGlobal.search-source);
+                        selected(value) => {
+                            if OnlineGlobal.search-source != value {
+                                OnlineGlobal.search-source = value;
+                                OnlineGlobal.cancel-catalog();
                             }
                         }
                     }
                 }
             }
 
-            // --- Online Section ---
-            if OnlineGlobal.available: VerticalLayout {
-                spacing: 8px;
+            SettingsSection {
+                title: @tr("Appearance");
 
-                SettingsSectionHeader {
-                    text: @tr("Online");
+                SettingsRow {
+                    title: @tr("Theme");
+                    description: @tr("Choose light, dark, or match the system appearance.");
+
+                    SettingsSelect {
+                        accessible-name: @tr("Theme");
+                        viewport-top: root.absolute-position.y;
+                        viewport-bottom: root.absolute-position.y + root.height;
+                        options: [
+                            { value: "system", label: @tr("Follow system") },
+                            { value: "light", label: @tr("Light") },
+                            { value: "dark", label: @tr("Dark") },
+                        ];
+                        current-value: DisplayGlobal.follow_system_theme
+                            ? "system"
+                            : DisplayGlobal.light_ui ? "light" : "dark";
+                        current-label: DisplayGlobal.follow_system_theme
+                            ? @tr("Follow system")
+                            : DisplayGlobal.light_ui ? @tr("Light") : @tr("Dark");
+                        selected(value) => {
+                            if value == "system" {
+                                DisplayGlobal.follow_system_theme = true;
+                                root.set_follow_system_theme(true);
+                            } else {
+                                DisplayGlobal.follow_system_theme = false;
+                                root.set_light_theme(value == "light");
+                            }
+                        }
+                    }
                 }
 
-                SettingsCard {
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
+                SettingsDivider {}
 
-                        SettingsRowLabel {
-                            title: @tr("LX music source");
-                            description: root.has-sources
-                                ? ""
-                                : @tr("Import a custom JS script for online playback.");
-                        }
+                SettingsRow {
+                    title: @tr("Dynamic cover colors");
+                    description: @tr("Tint the now-playing view with colors extracted from album artwork.");
 
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSelect {
-                                accessible-name: @tr("LX music source");
-                                menu-open: select-menu.is-open && root.menu-state.id == 1;
-                                current-label: OnlineGlobal.importing ? @tr("Initializing…")
-                                    : OnlineGlobal.active-script == "" ? @tr("No source selected")
-                                    : OnlineGlobal.active-script-name == "" ? root.unnamed-script-label
-                                    : OnlineGlobal.active-script-name;
-                                enabled: !OnlineGlobal.importing && OnlineGlobal.scripts.length > 0;
-                                open-requested(hi, ax, ay, w, h) => {
-                                    let lx = ax - root.absolute-position.x;
-                                    let ly = ay - root.absolute-position.y;
-                                    root.menu-state = {
-                                        id: 1,
-                                        x: lx,
-                                        top: ly,
-                                        bottom: ly + h,
-                                        width: w,
-                                        options: OnlineGlobal.scripts,
-                                        current-value: OnlineGlobal.active-script,
-                                        unnamed-label: root.unnamed-script-label,
-                                    };
-                                    root.open-select-menu(hi);
-                                }
-                            }
-                        }
+                    SettingsSwitch {
+                        checked <=> Theme.cover-recoloring;
+                        accessible-name: @tr("Dynamic cover colors");
                     }
+                }
 
-                    if OnlineGlobal.active-script != "": SettingsDivider {}
+                SettingsDivider {}
 
-                    if OnlineGlobal.active-script != "": HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
+                SettingsRow {
+                    title: @tr("Language");
+                    description: @tr("Display language for the application interface.");
 
-                        SettingsRowLabel {
-                            title: @tr("Enabled");
-                            description: @tr("Resolve and stream online tracks with the imported source.");
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSwitch {
-                                checked <=> OnlineGlobal.enabled;
-                                enabled: !OnlineGlobal.importing;
-                                accessible-name: @tr("Enabled");
-                                toggled => { OnlineGlobal.enable-script(self.checked); }
-                            }
-                        }
-                    }
-
-                    SettingsDivider {}
-
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
-
-                        SettingsRowLabel {
-                            title: @tr("Preferred audio quality");
-                            description: @tr("Used first when playing online tracks; switches automatically if unavailable.");
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSelect {
-                                accessible-name: @tr("Preferred audio quality");
-                                menu-open: select-menu.is-open && root.menu-state.id == 2;
-                                current-label: OnlineGlobal.quality-name(OnlineGlobal.quality);
-                                open-requested(hi, ax, ay, w, h) => {
-                                    let lx = ax - root.absolute-position.x;
-                                    let ly = ay - root.absolute-position.y;
-                                    root.menu-state = {
-                                        id: 2,
-                                        x: lx,
-                                        top: ly,
-                                        bottom: ly + h,
-                                        width: w,
-                                        options: [
-                                            { value: "128k", label: OnlineGlobal.quality-name("128k") },
-                                            { value: "320k", label: OnlineGlobal.quality-name("320k") },
-                                            { value: "flac", label: OnlineGlobal.quality-name("flac") },
-                                            { value: "flac24bit", label: OnlineGlobal.quality-name("flac24bit") },
-                                        ],
-                                        current-value: OnlineGlobal.quality,
-                                        unnamed-label: "",
-                                    };
-                                    root.open-select-menu(hi);
-                                }
-                            }
-                        }
-                    }
-
-                    SettingsDivider {}
-
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
-
-                        SettingsRowLabel {
-                            title: @tr("Online search source");
-                            description: @tr("Default platform used when searching online catalogs.");
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSelect {
-                                accessible-name: @tr("Online search source");
-                                menu-open: select-menu.is-open && root.menu-state.id == 3;
-                                current-label: OnlineGlobal.source-name(OnlineGlobal.search-source);
-                                open-requested(hi, ax, ay, w, h) => {
-                                    let lx = ax - root.absolute-position.x;
-                                    let ly = ay - root.absolute-position.y;
-                                    root.menu-state = {
-                                        id: 3,
-                                        x: lx,
-                                        top: ly,
-                                        bottom: ly + h,
-                                        width: w,
-                                        options: [
-                                            { value: "kw", label: OnlineGlobal.source-name("kw") },
-                                            { value: "kg", label: OnlineGlobal.source-name("kg") },
-                                            { value: "tx", label: OnlineGlobal.source-name("tx") },
-                                            { value: "wy", label: OnlineGlobal.source-name("wy") },
-                                            { value: "mg", label: OnlineGlobal.source-name("mg") },
-                                            { value: "all", label: OnlineGlobal.source-name("all") },
-                                        ],
-                                        current-value: OnlineGlobal.search-source,
-                                        unnamed-label: "",
-                                    };
-                                    root.open-select-menu(hi);
-                                }
-                            }
+                    SettingsSelect {
+                        accessible-name: @tr("Language");
+                        viewport-top: root.absolute-position.y;
+                        viewport-bottom: root.absolute-position.y + root.height;
+                        options: [
+                            { value: "", label: "English" },
+                            { value: "zh_CN", label: "简体中文" },
+                        ];
+                        current-value: DisplayGlobal.lang;
+                        current-label: DisplayGlobal.lang == "zh_CN" ? "简体中文" : "English";
+                        selected(value) => {
+                            DisplayGlobal.lang = value;
+                            root.set_lang(value);
                         }
                     }
                 }
             }
 
-            // --- Appearance Section ---
-            VerticalLayout {
-                spacing: 8px;
+            SettingsSection {
+                title: @tr("About");
 
-                SettingsSectionHeader {
-                    text: @tr("Appearance");
-                }
+                SettingsRow {
+                    title: "SealMusic";
+                    description: @tr("SealMusic {} · GPL-3.0", root.version);
 
-                SettingsCard {
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
-
-                        SettingsRowLabel {
-                            title: @tr("Theme");
-                            description: @tr("Choose light, dark, or match the system appearance.");
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSelect {
-                                accessible-name: @tr("Theme");
-                                menu-open: select-menu.is-open && root.menu-state.id == 4;
-                                current-label: root.follow_system_theme
-                                    ? @tr("Follow system")
-                                    : root.light_ui ? @tr("Light") : @tr("Dark");
-                                open-requested(hi, ax, ay, w, h) => {
-                                    let lx = ax - root.absolute-position.x;
-                                    let ly = ay - root.absolute-position.y;
-                                    root.menu-state = {
-                                        id: 4,
-                                        x: lx,
-                                        top: ly,
-                                        bottom: ly + h,
-                                        width: w,
-                                        options: [
-                                            { value: "system", label: @tr("Follow system") },
-                                            { value: "light", label: @tr("Light") },
-                                            { value: "dark", label: @tr("Dark") },
-                                        ],
-                                        current-value: root.follow_system_theme
-                                            ? "system"
-                                            : root.light_ui ? "light" : "dark",
-                                        unnamed-label: "",
-                                    };
-                                    root.open-select-menu(hi);
-                                }
-                            }
-                        }
-                    }
-
-                    SettingsDivider {}
-
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
-
-                        SettingsRowLabel {
-                            title: @tr("Dynamic cover colors");
-                            description: @tr("Tint the now-playing view with colors extracted from album artwork.");
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSwitch {
-                                checked <=> root.cover_recoloring;
-                                accessible-name: @tr("Dynamic cover colors");
-                            }
-                        }
-                    }
-
-                    SettingsDivider {}
-
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
-
-                        SettingsRowLabel {
-                            title: @tr("Language");
-                            description: @tr("Display language for the application interface.");
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsSelect {
-                                accessible-name: @tr("Language");
-                                menu-open: select-menu.is-open && root.menu-state.id == 5;
-                                current-label: root.lang == "zh_CN" ? "简体中文" : "English";
-                                open-requested(hi, ax, ay, w, h) => {
-                                    let lx = ax - root.absolute-position.x;
-                                    let ly = ay - root.absolute-position.y;
-                                    root.menu-state = {
-                                        id: 5,
-                                        x: lx,
-                                        top: ly,
-                                        bottom: ly + h,
-                                        width: w,
-                                        options: [
-                                            { value: "", label: "English" },
-                                            { value: "zh_CN", label: "简体中文" },
-                                        ],
-                                        current-value: root.lang,
-                                        unnamed-label: "",
-                                    };
-                                    root.open-select-menu(hi);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // --- About Section ---
-            VerticalLayout {
-                spacing: 8px;
-
-                SettingsSectionHeader {
-                    text: @tr("About");
-                }
-
-                SettingsCard {
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
-                        padding-bottom: 16px;
-                        spacing: 24px;
-
-                        SettingsRowLabel {
-                            title: "SealMusic";
-                            description: @tr("SealMusic {} · GPL-3.0", root.version);
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 0;
-                            alignment: center;
-
-                            SettingsButton {
-                                text: @tr("Upstream project");
-                                has-icon: true;
-                                icon: IconSet.ExternalLink;
-                                clicked => { root.open-upstream(); }
-                            }
-                        }
+                    SettingsButton {
+                        text: @tr("Upstream project");
+                        has-icon: true;
+                        icon: IconSet.ExternalLink;
+                        clicked => { root.open-upstream(); }
                     }
                 }
             }
@@ -970,157 +901,6 @@ export component SettingsPanel inherits Rectangle {
                         has-icon: true;
                         icon: IconSet.Upload;
                         clicked => { OnlineGlobal.import-script(); }
-                    }
-                }
-            }
-        }
-    }
-
-    select-anchor := Rectangle {
-        x: root.menu-state.x;
-        y: root.menu-open-above
-            ? root.menu-state.top - root.menu-popup-height - 6px
-            : root.menu-state.bottom + 6px;
-        width: 1px;
-        height: 1px;
-
-        select-menu := PopupWindow {
-            width: max(1px, root.menu-state.width);
-            height: root.menu-popup-height;
-            close-policy: close-on-click-outside;
-            forward-focus: select-menu-focus;
-
-            select-menu-focus := FocusScope {
-                function reveal-highlighted-option() {
-                    let top = root.menu-highlighted-index * (root.menu-item-height + root.menu-item-spacing);
-                    select-menu-items.content-y = select-menu-items.content-y.clamp(
-                        -top, select-menu-items.height - top - root.menu-item-height);
-                }
-
-                key-pressed(event) => {
-                    if event.text == Key.Escape {
-                        select-menu.close();
-                        return accept;
-                    }
-                    if event.text == Key.DownArrow {
-                        if root.menu-state.options.length > 0 {
-                            root.menu-highlighted-index = root.menu-highlighted-index < 0
-                                ? 0
-                                : min(root.menu-highlighted-index + 1, root.menu-state.options.length - 1);
-                            self.reveal-highlighted-option();
-                        }
-                        return accept;
-                    }
-                    if event.text == Key.UpArrow {
-                        if root.menu-state.options.length > 0 {
-                            root.menu-highlighted-index = root.menu-highlighted-index < 0
-                                ? root.menu-state.options.length - 1
-                                : max(root.menu-highlighted-index - 1, 0);
-                            self.reveal-highlighted-option();
-                        }
-                        return accept;
-                    }
-                    if event.text == Key.Return || event.text == Key.Space {
-                        if root.menu-highlighted-index >= 0 && root.menu-highlighted-index < root.menu-state.options.length {
-                            root.apply-select-option(
-                                root.menu-state.id,
-                                root.menu-state.options[root.menu-highlighted-index].value);
-                        }
-                        select-menu.close();
-                        return accept;
-                    }
-                    return reject;
-                }
-
-                Rectangle {
-                    width: 100%;
-                    height: 100%;
-                    border-radius: 10px;
-                    background: Theme.is-dark ? Theme.panel : Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.is-dark ? Theme.border.with-alpha(0.7) : Theme.border;
-                    drop-shadow-blur: 14px;
-                    drop-shadow-offset-y: 4px;
-                    drop-shadow-color: Theme.is-dark ? #00000060 : #0000001a;
-
-                    select-menu-items := Flickable {
-                        x: 5px;
-                        y: 5px;
-                        width: parent.width - 10px;
-                        height: parent.height - 10px;
-                        content-width: self.width;
-                        content-height: root.menu-options-height;
-                        interactive: root.menu-options-height > self.height;
-
-                        VerticalLayout {
-                            x: 0px;
-                            y: 0px;
-                            width: select-menu-items.width;
-                            height: root.menu-options-height;
-                            spacing: root.menu-item-spacing;
-
-                            for opt[idx] in root.menu-state.options: Rectangle {
-                                property <bool> is-current: opt.value == root.menu-state.current-value;
-                                property <bool> is-active: item-touch.has-hover || idx == root.menu-highlighted-index;
-
-                                height: root.menu-item-height;
-                                border-radius: 6px;
-                                background: item-touch.pressed
-                                    ? Theme.press
-                                    : is-active
-                                        ? Theme.hover
-                                        : is-current
-                                            ? Theme.hover.with-alpha(0.5)
-                                            : transparent;
-                                animate background { duration: 100ms; }
-
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 8px;
-
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: opt.label == "" ? root.menu-state.unnamed-label : opt.label;
-                                        font-size: 13px;
-                                        font-weight: is-current ? 600 : 400;
-                                        color: is-current ? Theme.accent : Theme.text;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        accessible-role: none;
-                                    }
-
-                                    if is-current: Rectangle {
-                                        width: 16px;
-                                        IconDisplay {
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            icon: IconSet.Check;
-                                            size: 14px;
-                                            stroke: Theme.accent;
-                                            stroke-width: 2.2;
-                                        }
-                                    }
-                                }
-
-                                item-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    accessible-role: list-item;
-                                    accessible-label: opt.label == "" ? root.menu-state.unnamed-label : opt.label;
-                                    accessible-item-selectable: true;
-                                    accessible-item-selected: is-current;
-                                    accessible-item-index: idx;
-                                    accessible-action-default => {
-                                        root.apply-select-option(root.menu-state.id, opt.value);
-                                        select-menu.close();
-                                    }
-                                    clicked => {
-                                        root.apply-select-option(root.menu-state.id, opt.value);
-                                        select-menu.close();
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }

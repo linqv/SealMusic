@@ -1,11 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use super::{Event, PlayerCore, Queue, Status};
-use crate::library::{
-    Track, TrackId,
-    collections::{Collection, MemberEdit},
-    scan,
-};
+use super::{Event, PlayerCore, Queue};
+use crate::library::{Track, TrackId, collections::Collection, scan};
 
 #[derive(Clone, Copy)]
 pub(super) enum QueueSource {
@@ -92,17 +88,17 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         let Some(list) = self.collections.get(index) else {
             return;
         };
-        let edit = match (add, list.tracks.iter().position(|t| &t.id == id)) {
-            (false, Some(at)) => MemberEdit::Remove(at),
+        let saved = match (add, list.tracks.iter().position(|t| &t.id == id)) {
+            (false, Some(at)) => self.collections.remove_track(index, at),
             (true, None) => {
                 let Some(track) = self.find_collectible(id) else {
                     return;
                 };
-                MemberEdit::Insert(list.tracks.len(), track)
+                self.collections.add_track(index, track)
             }
             _ => return,
         };
-        if !self.collections.edit_member(index, edit) {
+        if !saved {
             (self.publish)(Event::CollectionSaveFailed);
             return;
         }
@@ -129,34 +125,5 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.queue = Queue::default();
         self.rebuild_order();
         true
-    }
-
-    pub(super) fn play_from(
-        &mut self,
-        track: Arc<Track>,
-        source: QueueSource,
-        via_lx: bool,
-    ) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        if via_lx || track.local_path().is_none() {
-            match self.begin_online(track, Status::Playing, None, 0, false, false, Duration::ZERO) {
-                Ok(()) => self.online.set_pending_queue(source),
-                Err(err) => {
-                    self.stop_if_drained();
-                    self.online_failure(err);
-                }
-            }
-            return Ok(());
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = via_lx;
-        let generation = self.playback_gen;
-        let result = self.load(track, Status::Playing, None, 0, false, false, Duration::ZERO);
-        // A track prepared while the output is unavailable still belongs to its selected queue.
-        if result.is_ok() || self.playback_gen != generation && self.state.status == Status::Paused
-        {
-            self.switch_queue(source);
-        }
-        result
     }
 }

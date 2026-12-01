@@ -1,8 +1,10 @@
-import { IconDisplay, IconSet } from "@lucide";
+import { Icon, IconDisplay, IconSet } from "@lucide";
 import { ListView } from "std-widgets.slint";
 import { CollectionsGlobal, LikeButton } from "collections.slint";
 import { PlaybackButton, SeekBar, TransportButtons } from "control_panel.slint";
-import { CoverBackdrop, Theme } from "theme.slint";
+import { OnlineGlobal } from "online.slint";
+import { DisplayGlobal, PlaybackGlobal } from "state.slint";
+import { Theme } from "theme.slint";
 import { LoopMode, LyricItem, LyricWord, SongInfo } from "types.slint";
 
 component ViewTab inherits Rectangle {
@@ -124,6 +126,31 @@ component PlaylistRow inherits Rectangle {
     }
 }
 
+component VolumeIconButton inherits Rectangle {
+    in property <Icon> icon;
+    in property <string> label;
+    callback clicked();
+
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    background: touch.has-hover ? Theme.text.with-alpha(0.1) : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    IconDisplay {
+        icon: root.icon;
+        size: 15px;
+        stroke: Theme.text.with-alpha(touch.has-hover ? 0.95 : 0.65);
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component AtmosphericVolumeBar inherits HorizontalLayout {
     in-out property <float> volume;
     callback change-volume(float);
@@ -138,33 +165,18 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
     height: 24px;
     spacing: 10px;
 
-    Rectangle {
+    VolumeIconButton {
         y: (parent.height - self.height) / 2;
-        width: 20px;
-        height: 20px;
-        border-radius: 10px;
-        background: mute-touch.has-hover ? Theme.text.with-alpha(0.1) : transparent;
-        accessible-role: button;
-        accessible-label: root.volume > 0 ? @tr("Mute") : @tr("Unmute");
-        accessible-action-default => { mute-touch.clicked(); }
-
-        IconDisplay {
-            icon: root.volume <= 0.001 ? IconSet.VolumeX : IconSet.Volume1;
-            size: 15px;
-            stroke: Theme.text.with-alpha(mute-touch.has-hover ? 0.95 : 0.65);
-        }
-
-        mute-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => {
-                if root.volume > 0.001 {
-                    root.saved-volume = root.volume;
-                    root.volume = 0;
-                } else {
-                    root.volume = root.saved-volume > 0.05 ? root.saved-volume : 0.7;
-                }
-                root.change-volume(root.volume);
+        icon: root.volume <= 0.001 ? IconSet.VolumeX : IconSet.Volume1;
+        label: root.volume > 0 ? @tr("Mute") : @tr("Unmute");
+        clicked => {
+            if root.volume > 0.001 {
+                root.saved-volume = root.volume;
+                root.volume = 0;
+            } else {
+                root.volume = root.saved-volume > 0.05 ? root.saved-volume : 0.7;
             }
+            root.change-volume(root.volume);
         }
     }
 
@@ -264,151 +276,117 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
         }
     }
 
-    Rectangle {
+    VolumeIconButton {
         y: (parent.height - self.height) / 2;
-        width: 20px;
-        height: 20px;
-        border-radius: 10px;
-        background: max-touch.has-hover ? Theme.text.with-alpha(0.1) : transparent;
-        accessible-role: button;
-        accessible-label: @tr("Max volume");
-        accessible-action-default => { max-touch.clicked(); }
-
-        IconDisplay {
-            icon: IconSet.Volume2;
-            size: 15px;
-            stroke: Theme.text.with-alpha(max-touch.has-hover ? 0.95 : 0.65);
-        }
-
-        max-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => {
-                root.volume = 1;
-                root.change-volume(1);
-            }
+        icon: IconSet.Volume2;
+        label: @tr("Max volume");
+        clicked => {
+            root.volume = 1;
+            root.change-volume(1);
         }
     }
 }
 
-component KaraokeWord inherits HorizontalLayout {
-    in property <LyricWord> word;
-    in property <int> word-index;
-    in property <int> active-word-index: -1;
-    in property <float> active-word-progress: 0;
-    in property <length> font-size;
-    in property <length> space-width;
+component SweepingText inherits Text {
+    in property <float> progress;
     in property <color> sung-color;
     in property <color> unsung-color;
-    in property <length> max-line-width;
 
-    private property <int> phase: root.word-index < root.active-word-index ? 2
-        : root.word-index == root.active-word-index ? 1 : 0;
-    private property <float> progress: root.phase == 2 ? 1.0
-        : root.phase == 0 ? 0.0 : root.active-word-progress;
     private property <float> feather: 0.16;
     private property <float> stop-hi: (root.progress * (1 + root.feather) - root.feather).clamp(0, 1);
     private property <float> stop-lo: (root.progress * (1 + root.feather)).clamp(0, 1);
     private property <brush> sung-brush: root.sung-color;
     private property <brush> unsung-brush: root.unsung-color;
 
+    font-weight: 700;
+    accessible-role: none;
+    color: root.progress <= 0.001 ? root.unsung-brush
+        : root.progress >= 0.999 ? root.sung-brush
+        : @linear-gradient(90deg,
+            root.sung-color 0%,
+            root.sung-color root.stop-hi,
+            root.unsung-color root.stop-lo,
+            root.unsung-color 100%);
+}
+
+component KaraokeWord inherits HorizontalLayout {
+    in property <LyricWord> word;
+    in property <int> word-index;
+    in property <length> font-size;
+    in property <length> space-width;
+    in property <color> sung-color;
+    in property <color> unsung-color;
+    in property <length> max-line-width;
+
     padding-right: root.word.space-after ? root.space-width : 0px;
 
-    Text {
+    SweepingText {
         max-width: root.max-line-width;
         text: root.word.text;
         font-size: root.font-size;
-        font-weight: 700;
         wrap: word-wrap;
-        accessible-role: none;
-        color: root.progress <= 0.001 ? root.unsung-brush
-            : root.progress >= 0.999 ? root.sung-brush
-            : @linear-gradient(90deg,
-                root.sung-color 0%,
-                root.sung-color root.stop-hi,
-                root.unsung-color root.stop-lo,
-                root.unsung-color 100%);
+        progress: root.word-index < DisplayGlobal.active_word_index ? 1.0
+            : root.word-index > DisplayGlobal.active_word_index ? 0.0
+            : DisplayGlobal.active_word_progress;
+        sung-color: root.sung-color;
+        unsung-color: root.unsung-color;
     }
 }
 
 component SingleLineKaraoke inherits HorizontalLayout {
-    in property <string> prefix;
-    in property <bool> prefix-space;
-    in property <string> active-word;
-    in property <bool> active-word-space;
-    in property <string> suffix;
-    in property <float> word-progress;
     in property <length> font-size;
     in property <length> space-width;
     in property <color> sung-color;
     in property <color> unsung-color;
 
-    private property <float> feather: 0.16;
-    private property <float> stop-hi: (root.word-progress * (1 + root.feather) - root.feather).clamp(0, 1);
-    private property <float> stop-lo: (root.word-progress * (1 + root.feather)).clamp(0, 1);
-    private property <brush> sung-brush: root.sung-color;
-    private property <brush> unsung-brush: root.unsung-color;
-
     alignment: start;
     spacing: 0px;
 
-    if root.prefix != "": Text {
-        text: root.prefix;
+    if DisplayGlobal.active_karaoke_prefix != "": Text {
+        text: DisplayGlobal.active_karaoke_prefix;
         font-size: root.font-size;
         font-weight: 700;
-        color: root.sung-brush;
+        color: root.sung-color;
         wrap: no-wrap;
         accessible-role: none;
     }
-    if root.prefix != "" && root.prefix-space: Rectangle {
+    if DisplayGlobal.active_karaoke_prefix != "" && DisplayGlobal.active_karaoke_prefix_space: Rectangle {
         width: root.space-width;
     }
-    if root.active-word != "": Text {
-        text: root.active-word;
+    if DisplayGlobal.active_karaoke_word != "": SweepingText {
+        text: DisplayGlobal.active_karaoke_word;
         font-size: root.font-size;
-        font-weight: 700;
         wrap: no-wrap;
-        accessible-role: none;
-        color: root.word-progress <= 0.001 ? root.unsung-brush
-            : root.word-progress >= 0.999 ? root.sung-brush
-            : @linear-gradient(90deg,
-                root.sung-color 0%,
-                root.sung-color root.stop-hi,
-                root.unsung-color root.stop-lo,
-                root.unsung-color 100%);
+        progress: DisplayGlobal.active_word_progress;
+        sung-color: root.sung-color;
+        unsung-color: root.unsung-color;
     }
-    if root.active-word != "" && root.active-word-space && root.suffix != "": Rectangle {
+    if DisplayGlobal.active_karaoke_word != "" && DisplayGlobal.active_karaoke_word_space && DisplayGlobal.active_karaoke_suffix != "": Rectangle {
         width: root.space-width;
     }
-    if root.suffix != "": Text {
-        text: root.suffix;
+    if DisplayGlobal.active_karaoke_suffix != "": Text {
+        text: DisplayGlobal.active_karaoke_suffix;
         font-size: root.font-size;
         font-weight: 700;
-        color: root.unsung-brush;
+        color: root.unsung-color;
         wrap: no-wrap;
         accessible-role: none;
     }
 }
 
 component LyricsView inherits Flickable {
-    in property <[LyricItem]> lyrics;
-    in property <int> active-index: -1;
-    in property <int> active-word-index: -1;
-    in property <float> active-word-progress: 0;
-    in property <string> active-karaoke-prefix;
-    in property <bool> active-karaoke-prefix-space;
-    in property <string> active-karaoke-word;
-    in property <bool> active-karaoke-word-space;
-    in property <string> active-karaoke-suffix;
-    in property <bool> can-seek;
     in property <bool> animate-follow;
     in property <length> font-size;
     in property <int> follow-seq;
     callback seek(float);
     callback wake-chrome();
 
+    private property <[LyricItem]> lyrics: DisplayGlobal.lyrics;
     private property <length> line-gap: (root.height * 0.036).clamp(18px, 32px);
     private property <length> inset-left: (root.width * 0.025).clamp(10px, 24px);
     private property <length> inset-right: (root.width * 0.04).clamp(14px, 44px);
+    private property <length> line-width: max(0px, root.width - root.inset-left - root.inset-right);
+    private property <length> translation-font-size: round(max(13, root.font-size / 1px * 0.58)) * 1px;
     private property <length> anchor: root.height * 0.30;
     private property <length> fade-zone: max(56px, root.height * 0.17);
     // Coarse scroll buckets avoid waking all offscreen rows on every 0.5px glide frame.
@@ -427,7 +405,7 @@ component LyricsView inherits Flickable {
     private property <int> layout-revision;
     private property <length> max-offset: root.content-height - root.height;
     private property <{ offset: length, revision: int }> follow-target: {
-        offset: root.active-index >= 0 && root.measured-index == root.active-index
+        offset: DisplayGlobal.active_lyric_index >= 0 && root.measured-index == DisplayGlobal.active_lyric_index
             ? (root.active-top - root.anchor).clamp(0px, root.max-offset) : -1px,
         revision: root.layout-revision,
     };
@@ -574,24 +552,19 @@ component LyricsView inherits Flickable {
         padding-bottom: root.height - root.anchor;
 
         for item[index] in root.lyrics: row := Rectangle {
-            property <bool> active: index == root.active-index;
+            property <bool> active: index == DisplayGlobal.active_lyric_index;
             property <bool> has-words: item.words.length > 0;
             property <bool> sweeping-karaoke: self.active
                 && self.has-words
-                && root.active-word-index >= 0
-                && root.active-word-index < item.words.length;
+                && DisplayGlobal.active_word_index >= 0
+                && DisplayGlobal.active_word_index < item.words.length;
             property <bool> in-viewport: self.active
                 || (self.y + self.height >= root.culled-scroll-y - 192px
                     && self.y <= root.culled-scroll-y + root.height + 192px);
             property <length> active-line-top: self.active ? self.y : -1px;
-            property <length> line-width: max(0px, root.width - root.inset-left - root.inset-right);
-            property <bool> wraps: base-text.preferred-width > self.line-width - 2px;
+            property <bool> wraps: base-text.preferred-width > root.line-width - 2px;
             property <length> row-center-y: self.y + self.height / 2;
-            property <bool> near-edge: self.in-viewport
-                && (self.row-center-y < root.fade-scroll-y + root.fade-zone
-                    || self.row-center-y > root.fade-scroll-y + root.height - root.fade-zone);
             property <float> raw-edge: !self.in-viewport ? 0.0
-                : !self.near-edge ? 1.0
                 : min(
                     ((self.row-center-y - root.fade-scroll-y) / root.fade-zone).clamp(0, 1),
                     ((root.fade-scroll-y + root.height - self.row-center-y) / root.fade-zone).clamp(0, 1)
@@ -626,9 +599,9 @@ component LyricsView inherits Flickable {
             accessible-label: self.in-viewport && item.translation != ""
                 ? "\{item.text}\n\{item.translation}"
                 : item.text;
-            accessible-enabled: root.can-seek;
+            accessible-enabled: PlaybackGlobal.can-seek;
             accessible-action-default => {
-                if root.can-seek { root.seek(item.time); }
+                if PlaybackGlobal.can-seek { root.seek(item.time); }
             }
 
             if row.in-viewport: Rectangle {
@@ -642,7 +615,7 @@ component LyricsView inherits Flickable {
                 }
 
                 lyric-touch := TouchArea {
-                    enabled: root.can-seek;
+                    enabled: PlaybackGlobal.can-seek;
                     mouse-cursor: pointer;
                     init => { row.row-hovered = self.has-hover; }
                     changed has-hover => { row.row-hovered = self.has-hover; }
@@ -657,7 +630,7 @@ component LyricsView inherits Flickable {
             content := VerticalLayout {
                 x: root.inset-left;
                 y: root.line-gap / 2;
-                width: row.line-width;
+                width: root.line-width;
                 height: self.preferred-height;
                 spacing: 0px;
 
@@ -673,7 +646,7 @@ component LyricsView inherits Flickable {
                         text: item.text;
                         font-size: root.font-size;
                         font-weight: 700;
-                        color: row.active && row.has-words && root.active-word-index < 0
+                        color: row.active && row.has-words && DisplayGlobal.active_word_index < 0
                             ? row.unsung-color
                             : row.sung-color;
                         horizontal-alignment: left;
@@ -687,12 +660,6 @@ component LyricsView inherits Flickable {
                         y: 0px;
                         width: 100%;
                         height: parent.height;
-                        prefix: root.active-karaoke-prefix;
-                        prefix-space: root.active-karaoke-prefix-space;
-                        active-word: root.active-karaoke-word;
-                        active-word-space: root.active-karaoke-word-space;
-                        suffix: root.active-karaoke-suffix;
-                        word-progress: root.active-word-progress;
                         font-size: root.font-size;
                         space-width: root.space-width;
                         sung-color: row.sung-color;
@@ -712,13 +679,11 @@ component LyricsView inherits Flickable {
                     for word[word-index] in item.words: KaraokeWord {
                         word: word;
                         word-index: word-index;
-                        active-word-index: root.active-word-index;
-                        active-word-progress: root.active-word-progress;
                         font-size: root.font-size;
                         space-width: root.space-width;
                         sung-color: row.sung-color;
                         unsung-color: row.unsung-color;
-                        max-line-width: row.line-width;
+                        max-line-width: root.line-width;
                     }
                 }
 
@@ -728,7 +693,7 @@ component LyricsView inherits Flickable {
                     Text {
                         width: 100%;
                         text: item.translation;
-                        font-size: round(max(13, root.font-size / 1px * 0.58)) * 1px;
+                        font-size: root.translation-font-size;
                         color: Theme.text.with-alpha((0.30 + 0.48 * row.emphasis) * row.edge-alpha);
                         horizontal-alignment: left;
                         wrap: word-wrap;
@@ -741,33 +706,7 @@ component LyricsView inherits Flickable {
 }
 
 export component NowPlaying inherits Rectangle {
-    in property <image> album-image;
-    in property <image> ambient-dark-image;
-    in property <image> ambient-light-image;
-    in property <bool> has-ambient-image;
-    in property <SongInfo> current-song;
-    in property <[SongInfo]> playlist;
-    in property <[LyricItem]> lyrics;
-    in property <int> active-lyric-index;
-    in property <int> active-word-index: -1;
-    in property <float> active-word-progress: 0;
-    in property <string> active-karaoke-prefix;
-    in property <bool> active-karaoke-prefix-space;
-    in property <string> active-karaoke-word;
-    in property <bool> active-karaoke-word-space;
-    in property <string> active-karaoke-suffix;
     in-out property <bool> show-playlist;
-    in property <bool> can-seek;
-    in property <string> buffering-status;
-    in property <string> buffering-track;
-    in property <float> progress;
-    in property <int> progress-secs;
-    in property <float> duration;
-    in property <bool> paused;
-    in property <bool> shuffle;
-    in property <LoopMode> loop-mode;
-    in-out property <float> volume;
-    in property <string> audio-quality;
     in property <bool> sliding;
     in property <bool> resting-open;
     in property <int> follow-seq;
@@ -790,7 +729,8 @@ export component NowPlaying inherits Rectangle {
         (root.height * 0.40).clamp(180px, 300px)
     );
     private property <float> vertical-space: ((root.height - 500px) / 200px).clamp(0, 1);
-    private property <bool> buffering-with-track: root.has-track && root.buffering-status != "";
+    private property <bool> has-track: DisplayGlobal.current_song.id != "";
+    private property <bool> buffering-with-track: root.has-track && OnlineGlobal.buffering-status != "";
     private property <length> title-height: 48px + 8px * root.vertical-space
         + (root.buffering-with-track ? (root.height >= 600px ? 24px : 20px) : 0px);
     private property <length> art-size: min(
@@ -799,17 +739,17 @@ export component NowPlaying inherits Rectangle {
     );
     private property <length> lyric-font-size: root.height >= 720px ? 32px
         : root.height >= 580px ? 26px : 22px;
-    private property <bool> has-track: root.current-song.id != "";
-    private property <string> subtitle: root.current-song.singer != "" && root.current-song.album != ""
-        ? "\{root.current-song.singer} — \{root.current-song.album}"
-        : root.current-song.singer != "" ? root.current-song.singer : root.current-song.album;
+    private property <string> subtitle: DisplayGlobal.current_song.singer != "" && DisplayGlobal.current_song.album != ""
+        ? "\{DisplayGlobal.current_song.singer} — \{DisplayGlobal.current_song.album}"
+        : DisplayGlobal.current_song.singer != "" ? DisplayGlobal.current_song.singer : DisplayGlobal.current_song.album;
     private property <bool> show-remaining: true;
     private property <bool> pointer-active: true;
     private property <int> idle-ticks: 0;
+    private property <bool> auto-hide-chrome: root.resting-open && !PlaybackGlobal.paused && !root.show-playlist;
     private property <bool> tabs-visible: root.show-playlist || root.pointer-active
         || tabs-hover.has-hover || lyrics-tab.hovered || playlist-tab.hovered
         || lyrics-tab.focused || playlist-tab.focused;
-    private property <float> cover-scale: root.paused ? 0.86 : 1.0;
+    private property <float> cover-scale: PlaybackGlobal.paused ? 0.86 : 1.0;
     animate cover-scale {
         duration: 420ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
@@ -821,35 +761,20 @@ export component NowPlaying inherits Rectangle {
         if !root.pointer-active {
             root.pointer-active = true;
         }
-        if root.resting-open && !root.paused && !root.show-playlist && !chrome-idle.running {
+        if root.auto-hide-chrome && !chrome-idle.running {
             chrome-idle.start();
         }
     }
 
-    changed resting-open => {
-        if root.resting-open {
+    changed auto-hide-chrome => {
+        if root.auto-hide-chrome {
             root.wake-chrome();
         } else {
             chrome-idle.stop();
             root.idle-ticks = 0;
-        }
-    }
-    changed paused => {
-        if !root.paused && root.resting-open && !root.show-playlist {
-            root.wake-chrome();
-        } else if root.paused {
-            chrome-idle.stop();
-            root.idle-ticks = 0;
-            root.pointer-active = true;
-        }
-    }
-    changed show-playlist => {
-        if root.show-playlist {
-            chrome-idle.stop();
-            root.idle-ticks = 0;
-            root.pointer-active = true;
-        } else {
-            root.wake-chrome();
+            if PlaybackGlobal.paused || root.show-playlist {
+                root.pointer-active = true;
+            }
         }
     }
 
@@ -871,31 +796,19 @@ export component NowPlaying inherits Rectangle {
         clip: true;
 
         // Pre-baked 64x64 opaque RGB ambient cover + 155deg scrim: single 1x draw pass, no alpha blend.
-        if Theme.cover-recoloring && root.has-ambient-image: Image {
+        if Theme.cover-recoloring && DisplayGlobal.has_ambient_image: Image {
             width: 100%;
             height: 100%;
-            source: Theme.is-dark ? root.ambient-dark-image : root.ambient-light-image;
+            source: Theme.is-dark ? DisplayGlobal.ambient_dark_image : DisplayGlobal.ambient_light_image;
             image-fit: fill;
         }
 
-        if !(Theme.cover-recoloring && root.has-ambient-image): Rectangle {
+        if !(Theme.cover-recoloring && DisplayGlobal.has_ambient_image): Rectangle {
             width: 100%;
             height: 100%;
-
-            if Theme.cover-active: CoverBackdrop {
-                base-color: Theme.is-dark ? #18212d : #f0f3f9;
-                animate-colors: root.resting-open;
-            }
-
-            Rectangle {
-                width: 100%;
-                height: 100%;
-                background: Theme.cover-active
-                    ? @linear-gradient(180deg, Theme.surface.with-alpha(0.12) 0%, Theme.surface.with-alpha(0.42) 100%)
-                    : @linear-gradient(180deg,
-                        Theme.surface.mix(Theme.is-dark ? #18212d : #f0f3f9, 0.12) 0%,
-                        Theme.surface.mix(Theme.is-dark ? #18212d : #f0f3f9, 0.42) 100%);
-            }
+            background: @linear-gradient(180deg,
+                Theme.surface.mix(Theme.is-dark ? #18212d : #f0f3f9, 0.12) 0%,
+                Theme.surface.mix(Theme.is-dark ? #18212d : #f0f3f9, 0.42) 100%);
         }
     }
 
@@ -938,9 +851,9 @@ export component NowPlaying inherits Rectangle {
         width: 100%;
         height: root.height - self.y;
         padding-left: root.gutter;
-        padding-right: (root.gutter * 0.7).clamp(24px, 64px);
+        padding-right: root.gutter * 0.7;
         padding-bottom: root.bottom-padding;
-        spacing: (root.gutter * 0.9).clamp(32px, 76px);
+        spacing: root.gutter * 0.9;
 
         VerticalLayout {
             width: root.column-width;
@@ -1009,7 +922,8 @@ export component NowPlaying inherits Rectangle {
                         Image {
                             width: 100%;
                             height: 100%;
-                            source: root.has-track ? root.album-image : @image-url("cover.svg");
+                            source: root.has-track && DisplayGlobal.album_image.width > 0
+                                ? DisplayGlobal.album_image : @image-url("cover.svg");
                             image-fit: cover;
                         }
                     }
@@ -1025,21 +939,21 @@ export component NowPlaying inherits Rectangle {
                     horizontal-stretch: 1;
                     alignment: center;
                     spacing: 2px;
-                    if root.has-track || root.buffering-status == "": Text {
-                        text: root.has-track ? root.current-song.song_name : @tr("No track selected");
+                    if root.has-track || OnlineGlobal.buffering-status == "": Text {
+                        text: root.has-track ? DisplayGlobal.current_song.song_name : @tr("No track selected");
                         font-size: root.height >= 600px ? 22px : 18px;
                         font-weight: 700;
                         color: Theme.text;
                         overflow: elide;
                     }
-                    if root.buffering-status != "" || root.subtitle != "": Text {
-                        text: root.buffering-status != "" ? root.buffering-status : root.subtitle;
+                    if OnlineGlobal.buffering-status != "" || root.subtitle != "": Text {
+                        text: OnlineGlobal.buffering-status != "" ? OnlineGlobal.buffering-status : root.subtitle;
                         font-size: 14px;
                         color: Theme.text.with-alpha(0.65);
                         overflow: elide;
                     }
-                    if root.buffering-status != "": Text {
-                        text: root.buffering-track;
+                    if OnlineGlobal.buffering-status != "": Text {
+                        text: OnlineGlobal.loading;
                         font-size: 14px;
                         color: Theme.text;
                         overflow: elide;
@@ -1047,7 +961,7 @@ export component NowPlaying inherits Rectangle {
                 }
                 if root.has-track: LikeButton {
                     y: (parent.height - self.height) / 2;
-                    track: root.current-song.id;
+                    track: DisplayGlobal.current_song.id;
                 }
                 if root.has-track: more-button := Rectangle {
                     y: (parent.height - self.height) / 2;
@@ -1061,8 +975,6 @@ export component NowPlaying inherits Rectangle {
                     accessible-action-default => { more-touch.clicked(); }
 
                     IconDisplay {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
                         icon: IconSet.Ellipsis;
                         size: 16px;
                         stroke: Theme.text.with-alpha(more-touch.has-hover ? 0.95 : 0.65);
@@ -1071,12 +983,12 @@ export component NowPlaying inherits Rectangle {
                     more-touch := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
-                            CollectionsGlobal.picker-anchor = {
-                                track: root.current-song.id,
-                                right: more-button.absolute-position.x + more-button.width,
-                                top: more-button.absolute-position.y,
-                                bottom: more-button.absolute-position.y + more-button.height,
-                            };
+                            CollectionsGlobal.open-picker(
+                                DisplayGlobal.current_song.id,
+                                more-button.absolute-position.x + more-button.width,
+                                more-button.absolute-position.y,
+                                more-button.absolute-position.y + more-button.height,
+                            );
                         }
                     }
                 }
@@ -1089,10 +1001,10 @@ export component NowPlaying inherits Rectangle {
                 seek-bar := SeekBar {
                     height: 14px;
                     atmospheric: true;
-                    enabled: root.can-seek && root.duration > 0;
-                    position: root.progress;
-                    duration: root.duration;
-                    track: root.current-song.id;
+                    enabled: PlaybackGlobal.can-seek && PlaybackGlobal.duration > 0;
+                    position: PlaybackGlobal.progress;
+                    duration: PlaybackGlobal.duration;
+                    track: DisplayGlobal.current_song.id;
                     seek(value) => { root.seek(value); }
                 }
                 Rectangle {
@@ -1101,16 +1013,14 @@ export component NowPlaying inherits Rectangle {
                     left-time := Text {
                         x: 0px;
                         y: (parent.height - self.height) / 2;
-                        text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : root.progress-secs);
+                        text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs);
                         color: Theme.text.with-alpha(0.62);
                         font-size: 11px;
                     }
 
-                    if root.audio-quality != "": Rectangle {
-                        property <length> max-center-width: max(
-                            0px,
-                            parent.width - 2 * max(left-time.preferred-width, right-time.preferred-width) - 12px
-                        );
+                    if PlaybackGlobal.audio-quality != "": Rectangle {
+                        property <length> max-center-width:
+                            parent.width - 2 * max(left-time.preferred-width, right-time.preferred-width) - 12px;
                         visible: self.max-center-width >= 48px;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
@@ -1122,8 +1032,8 @@ export component NowPlaying inherits Rectangle {
                         quality-label := Text {
                             x: 6px;
                             y: (parent.height - self.height) / 2;
-                            width: max(0px, parent.width - 12px);
-                            text: root.audio-quality;
+                            width: parent.width - 12px;
+                            text: PlaybackGlobal.audio-quality;
                             font-size: 10px;
                             font-weight: 600;
                             color: Theme.text.with-alpha(0.72);
@@ -1142,16 +1052,16 @@ export component NowPlaying inherits Rectangle {
                         accessible-action-default => { root.show-remaining = !root.show-remaining; }
 
                         right-time := Text {
-                            text: root.duration > 0
+                            text: PlaybackGlobal.duration > 0
                                 ? (root.show-remaining
-                                    ? "-\{root.format-duration(max(0, root.duration - (seek-bar.dragging ? seek-bar.displayed-position : root.progress-secs)))}"
-                                    : root.format-duration(root.duration))
+                                    ? "-\{root.format-duration(PlaybackGlobal.duration - (seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs))}"
+                                    : root.format-duration(PlaybackGlobal.duration))
                                 : "–:––";
                             color: time-touch.has-hover ? Theme.text.with-alpha(0.9) : Theme.text.with-alpha(0.62);
                             font-size: 11px;
                         }
                         time-touch := TouchArea {
-                            enabled: root.duration > 0;
+                            enabled: PlaybackGlobal.duration > 0;
                             mouse-cursor: pointer;
                             clicked => { root.show-remaining = !root.show-remaining; }
                         }
@@ -1163,9 +1073,6 @@ export component NowPlaying inherits Rectangle {
 
             TransportButtons {
                 expanded: true;
-                paused: root.paused;
-                shuffle: root.shuffle;
-                loop-mode: root.loop-mode;
                 animate-transitions: !root.sliding;
                 toggle-play => { root.toggle-play(); }
                 play-next => { root.play-next(); }
@@ -1177,7 +1084,7 @@ export component NowPlaying inherits Rectangle {
             Rectangle { height: 8px + 10px * root.vertical-space; }
 
             AtmosphericVolumeBar {
-                volume <=> root.volume;
+                volume <=> PlaybackGlobal.volume;
                 change-volume(value) => { root.change-volume(value); }
             }
         }
@@ -1185,21 +1092,9 @@ export component NowPlaying inherits Rectangle {
         Rectangle {
             horizontal-stretch: 1;
 
-            if !root.show-playlist && root.lyrics.length > 0: LyricsView {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                lyrics: root.lyrics;
-                active-index: root.active-lyric-index;
-                active-word-index: root.active-word-index;
-                active-word-progress: root.active-word-progress;
-                active-karaoke-prefix: root.active-karaoke-prefix;
-                active-karaoke-prefix-space: root.active-karaoke-prefix-space;
-                active-karaoke-word: root.active-karaoke-word;
-                active-karaoke-word-space: root.active-karaoke-word-space;
-                active-karaoke-suffix: root.active-karaoke-suffix;
-                can-seek: root.can-seek;
+            if !root.show-playlist && DisplayGlobal.lyrics.length > 0: LyricsView {
+                width: 100%;
+                height: 100%;
                 animate-follow: root.resting-open && !root.show-playlist;
                 font-size: root.lyric-font-size;
                 follow-seq: root.follow-seq;
@@ -1207,22 +1102,21 @@ export component NowPlaying inherits Rectangle {
                 wake-chrome => { root.wake-chrome(); }
             }
 
-            if root.show-playlist && root.playlist.length > 0: ListView {
-                x: 0px;
+            if root.show-playlist && DisplayGlobal.playlist.length > 0: ListView {
                 y: 12px;
-                width: parent.width;
-                height: max(0px, parent.height - 12px);
+                width: 100%;
+                height: parent.height - 12px;
                 mouse-drag-pan-enabled: false;
 
-                for track[index] in root.playlist: PlaylistRow {
+                for track[index] in DisplayGlobal.playlist: PlaylistRow {
                     song: track;
                     number: index + 1;
-                    current: track.id == root.current-song.id;
+                    current: track.id == DisplayGlobal.current_song.id;
                     play => { root.play-playlist-track(track.id); }
                 }
             }
 
-            if root.show-playlist ? root.playlist.length == 0 : root.lyrics.length == 0: Text {
+            if root.show-playlist ? DisplayGlobal.playlist.length == 0 : DisplayGlobal.lyrics.length == 0: Text {
                 width: 100%;
                 height: 100%;
                 text: root.show-playlist ? @tr("The playlist is empty") : @tr("No lyrics available");

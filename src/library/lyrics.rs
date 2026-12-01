@@ -46,9 +46,18 @@ pub fn read_lyrics(path: &Path, embedded: Option<&str>) -> Vec<LyricLine> {
 }
 
 fn parse_stamp_seconds(stamp: &str) -> Option<f32> {
-    let (minutes, seconds) = stamp.split_once(':')?;
-    let (Ok(m), Ok(s)) = (minutes.parse::<u32>(), seconds.parse::<f32>()) else {
-        return None;
+    let (minutes, rest) = stamp.split_once(':')?;
+    let m = minutes.parse::<u32>().ok()?;
+    let s = if let Some((secs, frac)) = rest.split_once(':') {
+        if secs.is_empty()
+            || frac.is_empty()
+            || !secs.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        format!("{secs}.{frac}").parse::<f32>().ok()?
+    } else {
+        rest.parse::<f32>().ok()?
     };
     (0.0..60.0).contains(&s).then_some(m as f32 * 60.0 + s)
 }
@@ -126,6 +135,8 @@ fn parse_inline_words(raw: &str, line_time: f32) -> (slint::SharedString, Vec<Ly
 }
 
 pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
+    let normalized = text.contains('\r').then(|| text.replace("\r\n", "\n").replace('\r', "\n"));
+    let text = normalized.as_deref().unwrap_or(text);
     let mut lines = Vec::new();
     let mut times = Vec::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
@@ -179,82 +190,14 @@ fn finalize_inline_word_durations(lines: &mut [LyricLine]) {
         if let Some(last) = line.words.last_mut()
             && last.duration <= 0.0
         {
-            let line_end = line.time + effective_sweep_duration(&line.text, line.duration);
-            last.duration = (line_end - last.time).clamp(0.15, 2.5);
+            let est = if line.duration > 0.0 && line.duration < LAST_LINE_SENTINEL_DURATION - 0.5 {
+                line.time + line.duration - last.time
+            } else {
+                last.text.chars().count() as f32 * 0.25
+            };
+            last.duration = est.clamp(0.15, 2.5);
         }
     }
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3040..=0x30FF // Hiragana & Katakana
-            | 0x3400..=0x4DBF // CJK Ext A
-            | 0x4E00..=0x9FFF // CJK Unified
-            | 0xAC00..=0xD7AF // Hangul
-            | 0xF900..=0xFAFF // CJK Compatibility
-    )
-}
-
-fn is_attached_trailing_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        ',' | '.'
-            | '!'
-            | '?'
-            | ';'
-            | ':'
-            | ')'
-            | ']'
-            | '}'
-            | '"'
-            | '\''
-            | '’'
-            | '”'
-            | '，'
-            | '。'
-            | '！'
-            | '？'
-            | '、'
-            | '；'
-            | '：'
-            | '）'
-            | '】'
-            | '》'
-            | '」'
-            | '』'
-            | '…'
-            | '—'
-            | '~'
-            | '～'
-    )
-}
-
-fn char_weight(ch: char) -> f32 {
-    if ch.is_whitespace() {
-        0.35
-    } else if is_cjk(ch) {
-        1.6
-    } else if ch.is_ascii_punctuation() || is_attached_trailing_punct(ch) {
-        0.4
-    } else {
-        1.0
-    }
-}
-
-fn text_weight(text: &str) -> f32 {
-    text.chars().map(char_weight).sum::<f32>().max(0.5)
-}
-
-fn effective_sweep_duration(text: &str, raw_duration: f32) -> f32 {
-    let estimated = (text_weight(text) * 0.24).clamp(1.8, 9.0);
-    if !raw_duration.is_finite() || raw_duration <= 0.0 {
-        return estimated;
-    }
-    if raw_duration >= LAST_LINE_SENTINEL_DURATION - 0.5 || raw_duration > 14.0 {
-        return estimated.min(raw_duration);
-    }
-    (raw_duration * 0.94).max(0.25)
 }
 
 fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord<'_>> {
@@ -289,21 +232,28 @@ fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord<'_>> {
 /// pairs and keeps explicit word-level sweep timings intact while leaving plain
 /// line-synced LRC unsplit.
 pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<DisplayLyricLine<'_>> {
-    struct RawGroup<'a> {
-        time: f32,
-        explicit_end: Option<f32>,
-        text: &'a str,
-        translation: String,
-        words: &'a [LyricWord],
-    }
+    let mut result: Vec<DisplayLyricLine<'_>> = Vec::new();
+    let mut explicit_ends: Vec<Option<f32>> = Vec::new();
 
-    let mut groups: Vec<RawGroup<'_>> = Vec::new();
+    let explicit_end_of = |line: &LyricLine| -> Option<f32> {
+        if line.words.is_empty() {
+            return None;
+        }
+        let word_end = line.words.iter().map(|w| w.time + w.duration).fold(line.time, f32::max);
+        let line_end = if line.duration > 0.0 && line.duration < LAST_LINE_SENTINEL_DURATION - 0.5 {
+            line.time + line.duration
+        } else {
+            word_end
+        };
+        Some(word_end.max(line_end))
+    };
+
     for line in lines {
         let text = line.text.trim();
         if text.is_empty() || !line.time.is_finite() || line.time < 0.0 {
             continue;
         }
-        if let Some(last) = groups.last_mut()
+        if let Some(last) = result.last_mut()
             && (line.time - last.time).abs() < SAME_TIMESTAMP_EPSILON
         {
             if text != last.text && !last.translation.split(" / ").any(|part| part == text) {
@@ -313,59 +263,41 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
                 last.translation.push_str(text);
             }
             if last.words.is_empty() && !line.words.is_empty() {
-                last.words = &line.words;
+                last.words = normalize_timed_words(&line.words);
+                *explicit_ends.last_mut().unwrap() = explicit_end_of(line);
             }
             continue;
         }
-        let explicit_end = if !line.words.is_empty() {
-            let word_end = line.words.iter().map(|w| w.time + w.duration).fold(line.time, f32::max);
-            let line_end =
-                if line.duration > 0.0 && line.duration < LAST_LINE_SENTINEL_DURATION - 0.5 {
-                    line.time + line.duration
-                } else {
-                    word_end
-                };
-            Some(word_end.max(line_end))
-        } else {
-            None
-        };
-        groups.push(RawGroup {
+        explicit_ends.push(explicit_end_of(line));
+        result.push(DisplayLyricLine {
             time: line.time,
-            explicit_end,
+            end_time: 0.0,
             text,
             translation: String::new(),
-            words: &line.words,
+            words: if line.words.is_empty() {
+                Vec::new()
+            } else {
+                normalize_timed_words(&line.words)
+            },
         });
     }
 
-    let mut result = Vec::with_capacity(groups.len());
-    let mut groups = groups.into_iter().peekable();
-    while let Some(g) = groups.next() {
-        let next_start = groups.peek().map(|next| next.time);
-        let gap = match next_start {
-            Some(next) if next > g.time => next - g.time,
-            _ if track_duration > g.time => track_duration - g.time,
-            _ => LAST_LINE_SENTINEL_DURATION,
+    for i in 0..result.len() {
+        let start = result[i].time;
+        let next_start = result.get(i + 1).map(|next| next.time);
+        let fallback_end = match next_start {
+            Some(next) if next > start => next,
+            _ if track_duration > start => track_duration,
+            _ => start + LAST_LINE_SENTINEL_DURATION,
         };
-        let end_time = match g.explicit_end {
-            Some(exp) if exp > g.time => match next_start {
-                Some(next) if next > g.time => exp.min(next),
+        let end = match explicit_ends[i] {
+            Some(exp) if exp > start => match next_start {
+                Some(next) if next > start => exp.min(next),
                 _ => exp,
             },
-            _ => g.time + gap,
+            _ => fallback_end,
         };
-        let words = if !g.words.is_empty() {
-            normalize_timed_words(g.words)
-        } else {
-            Vec::new()
-        };
-        result.push(DisplayLyricLine {
-            time: g.time,
-            end_time: end_time.max(g.time + 0.1),
-            text: g.text,
-            translation: g.translation,
-            words,
-        });
+        result[i].end_time = end.max(start + 0.1);
     }
     result
 }

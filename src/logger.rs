@@ -1,55 +1,37 @@
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
 };
 
 use env_logger::Target;
 use log::LevelFilter;
 
-struct MultiWriter {
-    console: Box<dyn Write + Send>,
-    file: Box<dyn Write + Send>,
-}
+struct MultiWriter(io::Stdout, fs::File);
 
 impl Write for MultiWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.console.write(buf)?;
-        self.file.write(buf)
+        let _ = self.0.write_all(buf);
+        self.1.write_all(buf)?;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.console.flush()?;
-        self.file.flush()
-    }
-}
-
-fn get_log_path() -> PathBuf {
-    let f_name = ".sealmusic.log";
-    if let Some(mut p) = home::home_dir() {
-        p.push(f_name);
-        p
-    } else {
-        PathBuf::from(f_name)
+        let _ = self.0.flush();
+        self.1.flush()
     }
 }
 
 pub fn init_default_logger() {
-    let log_path = get_log_path();
-    if log_path.exists() && fs::metadata(&log_path).unwrap().len() > 1024 * 1024 * 10 {
-        fs::remove_file(&log_path).expect("Failed to remove old log file");
+    let log_path = home::home_dir().unwrap_or_default().join(".sealmusic.log");
+    if fs::metadata(&log_path).is_ok_and(|meta| meta.len() > 10 * 1024 * 1024) {
+        let _ = fs::remove_file(&log_path);
     }
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("can't open this file!");
-    let log_target = Box::new(MultiWriter {
-        console: Box::new(io::stdout()),
-        file: Box::new(log_file),
-    });
+    let target = match fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(file) => Target::Pipe(Box::new(MultiWriter(io::stdout(), file))),
+        Err(_) => Target::Stdout,
+    };
     env_logger::builder()
-        .format(move |buf, record| {
+        .format(|buf, record| {
             writeln!(
                 buf,
                 "[{} | {} | {}:{}] --> {}",
@@ -62,6 +44,6 @@ pub fn init_default_logger() {
         })
         .filter(None, LevelFilter::Info)
         .filter_module("zbus", LevelFilter::Warn)
-        .target(Target::Pipe(log_target))
+        .target(target)
         .init();
 }

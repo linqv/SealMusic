@@ -2,10 +2,7 @@ pub mod crypto;
 mod http;
 mod utils;
 mod worker;
-use std::{
-    collections::HashMap, fs::File, io::Read, path::Path, process::Stdio, sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::HashMap, fs::File, io::Read, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{
@@ -134,28 +131,7 @@ impl Session {
         self.phase_with_timeout(command, Duration::from_secs(12)).await
     }
 
-    pub async fn initialize_with_alert(
-        script: String,
-        worker_arg: &str,
-        on_alert: AlertHandler,
-    ) -> Result<Self> {
-        static CLIENT: OnceLock<Client> = OnceLock::new();
-        let client = if let Some(client) = CLIENT.get() {
-            client.clone()
-        } else {
-            let built = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
-            CLIENT.get_or_init(|| built).clone()
-        };
-        Self::initialize_with_client(script, worker_arg, client, on_alert).await
-    }
-
-    pub async fn initialize_direct(script: String, worker_arg: &str) -> Result<Self> {
-        let client =
-            Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
-        Self::initialize_with_client(script, worker_arg, client, Box::new(|_| {})).await
-    }
-
-    pub async fn initialize_with_client(
+    pub async fn initialize(
         script: String,
         worker_arg: &str,
         client: Client,

@@ -10,7 +10,10 @@ export component SidebarNavItem inherits Rectangle {
     callback clicked();
     height: 38px;
     border-radius: 8px;
-    background: touch.pressed ? Theme.press : (selected ? Theme.hover : (touch.has-hover ? Theme.hover : transparent));
+    background: touch.pressed ? Theme.press : (selected || touch.has-hover ? Theme.hover : transparent);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
 
     Rectangle {
         visible: selected;
@@ -23,8 +26,6 @@ export component SidebarNavItem inherits Rectangle {
     }
 
     HorizontalLayout {
-        width: 100%;
-        height: 100%;
         padding-left: 14px;
         padding-right: 10px;
         spacing: expanded ? 10px : 0px;
@@ -36,8 +37,6 @@ export component SidebarNavItem inherits Rectangle {
         Rectangle {
             width: 20px;
             IconDisplay {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
                 icon: root.icon;
                 size: 18px;
                 stroke: root.selected ? Theme.accent : Theme.text-secondary;
@@ -112,8 +111,6 @@ export component Sidebar inherits Rectangle {
                 Rectangle {
                     width: 20px;
                     IconDisplay {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
                         icon: root.expanded ? IconSet.PanelLeftClose : IconSet.PanelLeftOpen;
                         size: 18px;
                         stroke: Theme.text-secondary;
@@ -163,9 +160,6 @@ export component Sidebar inherits Rectangle {
             icon: IconSet.ListMusic;
             label: root.collections-title;
             selected: root.current_page == 0;
-            accessible-role: button;
-            accessible-label: self.label;
-            accessible-action-default => { self.clicked(); }
             clicked => {
                 root.collections-expanded = true;
                 root.expanded = true;

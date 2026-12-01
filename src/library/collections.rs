@@ -23,31 +23,32 @@ pub struct Collections {
     load_failed: bool,
 }
 
-/// One reversible edit; rollback keeps the original order without copying the list.
-pub(crate) enum MemberEdit {
-    Insert(usize, Arc<Track>),
-    Remove(usize),
-}
-
-impl MemberEdit {
-    fn apply(self, tracks: &mut Vec<Arc<Track>>) -> Self {
-        match self {
-            Self::Insert(at, track) => {
-                tracks.insert(at, track);
-                Self::Remove(at)
-            }
-            Self::Remove(at) => Self::Insert(at, tracks.remove(at)),
-        }
-    }
-}
-
 impl Collections {
-    pub(crate) fn edit_member(&mut self, index: usize, edit: MemberEdit) -> bool {
-        let undo = edit.apply(&mut self.get_mut(index).unwrap().tracks);
+    pub(crate) fn add_track(&mut self, index: usize, track: Arc<Track>) -> bool {
+        let Some(list) = self.get_mut(index) else {
+            return false;
+        };
+        list.tracks.push(track);
         if self.save() {
             return true;
         }
-        undo.apply(&mut self.get_mut(index).unwrap().tracks);
+        if let Some(list) = self.get_mut(index) {
+            list.tracks.pop();
+        }
+        false
+    }
+
+    pub(crate) fn remove_track(&mut self, index: usize, at: usize) -> bool {
+        let Some(list) = self.get_mut(index) else {
+            return false;
+        };
+        let removed = list.tracks.remove(at);
+        if self.save() {
+            return true;
+        }
+        if let Some(list) = self.get_mut(index) {
+            list.tracks.insert(at, removed);
+        }
         false
     }
 
@@ -214,9 +215,9 @@ mod tests {
             ..Default::default()
         };
         collections.likes.tracks = original.clone();
-        assert!(!collections.edit_member(0, MemberEdit::Remove(1)));
+        assert!(!collections.remove_track(0, 1));
         assert_eq!(collections.likes.tracks, original);
-        assert!(!collections.edit_member(0, MemberEdit::Insert(3, track("d"))));
+        assert!(!collections.add_track(0, track("d")));
         assert_eq!(collections.likes.tracks, original);
     }
 

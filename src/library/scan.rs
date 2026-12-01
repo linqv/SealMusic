@@ -1,10 +1,10 @@
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
-
-use rayon::prelude::*;
 
 use super::{SortKey, Track, metadata::read_meta_info};
 
@@ -23,9 +23,9 @@ fn audio_paths(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-fn read_raw_track(path: &Path) -> Option<Track> {
+fn read_track(path: &Path) -> Option<Arc<Track>> {
     match read_meta_info(path) {
-        Ok(track) => Some(track),
+        Ok(track) => Some(Arc::new(track)),
         Err(err) => {
             log::warn!("{}: {err}", path.display());
             None
@@ -33,48 +33,50 @@ fn read_raw_track(path: &Path) -> Option<Track> {
     }
 }
 
-fn intern_shared(pool: &mut HashSet<slint::SharedString>, value: &mut slint::SharedString) {
-    // Strings <= 23 bytes are already stored inline by SharedString without heap allocation.
-    if value.len() <= 23 {
-        return;
-    }
-    if let Some(existing) = pool.get(value.as_str()) {
-        *value = existing.clone();
-    } else {
-        pool.insert(value.clone());
-    }
-}
-
-fn finalize_tracks(raw: Vec<Track>) -> Vec<Arc<Track>> {
-    let mut pool = HashSet::new();
-    raw.into_iter()
-        .map(|mut track| {
-            intern_shared(&mut pool, &mut track.artist);
-            intern_shared(&mut pool, &mut track.album);
-            Arc::new(track)
-        })
-        .collect()
-}
-
-#[cfg(test)]
-fn read_track(path: &Path) -> Option<Arc<Track>> {
-    read_raw_track(path).map(Arc::new)
+fn scan_parallel(paths: &[PathBuf]) -> Vec<Arc<Track>> {
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            if let Ok(handle) =
+                std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(scope, || {
+                    let mut chunk = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(idx) else {
+                            break;
+                        };
+                        if let Some(track) = read_track(path) {
+                            chunk.push(track);
+                        }
+                    }
+                    chunk
+                })
+            {
+                handles.push(handle);
+            }
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        if handles.is_empty() {
+            out.extend(paths.iter().filter_map(|p| read_track(p)));
+            return out;
+        }
+        for handle in handles {
+            if let Ok(chunk) = handle.join() {
+                out.extend(chunk);
+            }
+        }
+        out
+    })
 }
 
 pub fn scan(dir: &Path) -> std::io::Result<Vec<Arc<Track>>> {
     let paths = audio_paths(dir)?;
     if paths.len() < 32 {
-        return Ok(finalize_tracks(paths.iter().filter_map(|p| read_raw_track(p)).collect()));
+        return Ok(paths.iter().filter_map(|p| read_track(p)).collect());
     }
-    let threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2);
-    if let Ok(pool) =
-        rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(512 * 1024).build()
-    {
-        let raw: Vec<Track> =
-            pool.install(|| paths.par_iter().filter_map(|p| read_raw_track(p)).collect());
-        return Ok(finalize_tracks(raw));
-    }
-    Ok(finalize_tracks(paths.iter().filter_map(|p| read_raw_track(p)).collect()))
+    Ok(scan_parallel(&paths))
 }
 
 pub fn sort(tracks: &mut [Arc<Track>], key: SortKey, ascending: bool) {
@@ -98,26 +100,8 @@ pub fn search(query: &str, tracks: &[Arc<Track>]) -> Vec<Arc<Track>> {
     if query.is_empty() {
         return vec![];
     }
-    let mut scratch = String::new();
-    let mut score = |value: &str, exact, prefix, partial| {
-        let lowered = if value.is_ascii() {
-            if !value.bytes().any(|b| b.is_ascii_uppercase()) {
-                value
-            } else {
-                scratch.clear();
-                scratch.push_str(value);
-                scratch.make_ascii_lowercase();
-                scratch.as_str()
-            }
-        } else {
-            scratch.clear();
-            for ch in value.chars() {
-                for lower in ch.to_lowercase() {
-                    scratch.push(lower);
-                }
-            }
-            scratch.as_str()
-        };
+    let score = |value: &str, exact, prefix, partial| {
+        let lowered = value.to_lowercase();
         if lowered == query {
             exact
         } else if lowered.starts_with(&query) {
@@ -226,7 +210,7 @@ mod benchmarks {
             for parallel in [run % 2 == 0, run % 2 != 0] {
                 let start = Instant::now();
                 let mut songs: Vec<_> = if parallel {
-                    paths.par_iter().filter_map(|p| read_track(p)).collect()
+                    scan_parallel(&paths)
                 } else {
                     paths.iter().filter_map(|p| read_track(p)).collect()
                 };

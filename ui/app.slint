@@ -2,6 +2,8 @@ import { OnlineGlobal } from "online.slint";
 export { OnlineGlobal }
 import { CollectionPicker, CollectionsGlobal } from "collections.slint";
 export { CollectionsGlobal }
+import { DisplayGlobal, PlaybackGlobal } from "state.slint";
+export { DisplayGlobal, PlaybackGlobal }
 import { Theme } from "theme.slint";
 export { Theme }
 import { Palette } from "std-widgets.slint";
@@ -31,50 +33,6 @@ export {
     LyricWord,
     SongInfo,
     SortKey,
-}
-
-// === Group 1: Audio playback engine state ===
-export global PlaybackGlobal {
-    in property <bool> can-seek;
-    in-out property <float> progress;
-    in-out property <int> progress_secs;
-    in-out property <float> duration;
-    in-out property <bool> paused;
-    in-out property <LoopMode> loop_mode;
-    in-out property <bool> shuffle;
-    in-out property <float> volume;
-    in property <string> audio-quality;
-}
-
-// === Group 2: All display & settings state ===
-export global DisplayGlobal {
-    in-out property <SongInfo> current_song;
-    in-out property <[LyricItem]> lyrics;
-    in-out property <int> active_lyric_index: -1;
-    in-out property <int> active_word_index: -1;
-    in-out property <float> active_word_progress: 0;
-    in-out property <string> active_karaoke_prefix;
-    in-out property <bool> active_karaoke_prefix_space;
-    in-out property <string> active_karaoke_word;
-    in-out property <bool> active_karaoke_word_space;
-    in-out property <string> active_karaoke_suffix;
-    in property <[SongInfo]> playlist;
-    in property <image> album_image;
-    in property <image> ambient_dark_image;
-    in property <image> ambient_light_image;
-    in property <bool> has_ambient_image;
-    in-out property <string> song_dir;
-
-    in-out property <SortKey> sort_key;
-    in-out property <bool> sort_ascending: true;
-    in-out property <string> lang;
-    in-out property <bool> light_ui;
-    in-out property <bool> follow_system_theme;
-    in property <[SongInfo]> library_songs;
-    in-out property <[SongInfo]> search_results;
-    in-out property <string> search_query;
-    in-out property <string> app-font-family;
-    in-out property <length> gallery_viewport_y: 0px;
 }
 
 export component AppTray inherits SystemTrayIcon {
@@ -126,7 +84,7 @@ export component AppTray inherits SystemTrayIcon {
 }
 
 export component MainWindow inherits Window {
-    default-font-family <=> DisplayGlobal.app-font-family;
+    default-font-family: DisplayGlobal.app-font-family;
     default-font-size: 14px;
     preferred-width: 900px;
     preferred-height: 510px;
@@ -179,7 +137,7 @@ export component MainWindow inherits Window {
     // do not subscribe to per-frame `now-playing-offset` updates during a slide.
     out property <bool> now-playing-sliding: false;
     out property <bool> now-playing-visible: false;
-    private property <bool> now-playing-resting-open: false;
+    private property <bool> now-playing-resting-open: root.now-playing-open && !root.now-playing-sliding;
     private property <bool> main-view-visible: true;
     private property <bool> show-playlist;
     out property <bool> playlist-visible: root.show-playlist && root.now-playing-visible;
@@ -222,7 +180,6 @@ export component MainWindow inherits Window {
         root.now-playing-sliding = root.raw-now-playing-sliding;
         root.now-playing-visible = root.raw-now-playing-visible;
         root.main-view-visible = root.raw-main-view-visible;
-        root.now-playing-resting-open = root.now-playing-open && !root.now-playing-sliding;
     }
     function set-now-playing(open: bool) {
         root.close-collection-picker();
@@ -255,17 +212,9 @@ export component MainWindow inherits Window {
     changed width => { root.close-collection-picker(); }
     changed height => { root.close-collection-picker(); }
     window-frame := Rectangle {
-        width: 100%;
-        height: 100%;
-        background: Theme.panel;
         clip: true;
 
         content-pane := FocusScope {
-            x: 0px;
-            y: 0px;
-            width: 100%;
-            height: 100%;
-
             Rectangle {
                 x: 0px;
                 y: 0px;
@@ -296,66 +245,22 @@ export component MainWindow inherits Window {
                             clip: true;
 
                             if root.current_page == 0: SongListView {
-                                width: 100%;
-                                height: 100%;
-                                ascending <=> DisplayGlobal.sort_ascending;
-                                sort-key <=> DisplayGlobal.sort_key;
-                                scroll-y <=> DisplayGlobal.gallery_viewport_y;
-                                current-song: DisplayGlobal.current_song;
                                 sort-songs(key, asc) => { root.sort_song_list(key, asc); }
                                 browse => { root.navigate(1); }
                             }
 
                             if root.current_page == 1: SearchPanel {
-                                x: 0px;
-                                y: 0px;
-                                width: 100%;
-                                height: 100%;
-                                search-query <=> DisplayGlobal.search_query;
-                                library-songs: DisplayGlobal.library_songs;
-                                search-results <=> DisplayGlobal.search_results;
-                                current-song <=> DisplayGlobal.current_song;
-                                search(query) => {
-                                    root.search_songs(query);
-                                }
-                                play-song(info) => {
-                                    root.play(info);
-                                }
+                                search(query) => { root.search_songs(query); }
+                                play-song(info) => { root.play(info); }
                             }
 
-                            if root.current_page == 3: Rectangle {
-                                width: 100%;
-                                height: 100%;
-                                background: Theme.surface;
-                                TouchArea {
-                                    clicked => {
-                                        root.focus();
-                                    }
-                                }
-
-                                SettingsPanel {
-                                    width: 100%;
-                                    height: 100%;
-                                    version: root.version;
-                                    open-upstream => { root.open_url_in_browser("https://github.com/Jordan-Haidee/zeedle"); }
-                                    song_dir <=> DisplayGlobal.song_dir;
-                                    lang <=> DisplayGlobal.lang;
-                                    follow_system_theme <=> DisplayGlobal.follow_system_theme;
-                                    light_ui <=> DisplayGlobal.light_ui;
-                                    cover_recoloring <=> Theme.cover-recoloring;
-                                    set_lang(l) => {
-                                        root.set_lang(l);
-                                    }
-                                    set_follow_system_theme(yes) => {
-                                        root.set_follow_system_theme(yes);
-                                    }
-                                    set_light_theme(yes) => {
-                                        root.set_light_theme(yes);
-                                    }
-                                    select_song_dir => {
-                                        root.select_song_dir();
-                                    }
-                                }
+                            if root.current_page == 3: SettingsPanel {
+                                version: root.version;
+                                open-upstream => { root.open_url_in_browser("https://github.com/Jordan-Haidee/zeedle"); }
+                                set_lang(l) => { root.set_lang(l); }
+                                set_follow_system_theme(yes) => { root.set_follow_system_theme(yes); }
+                                set_light_theme(yes) => { root.set_light_theme(yes); }
+                                select_song_dir => { root.select_song_dir(); }
                             }
 
                             // Match the sidebar at the corner without clipping the page into a texture.
@@ -372,18 +277,6 @@ export component MainWindow inherits Window {
                         }
 
                         ControlPanel {
-                            buffering-status: OnlineGlobal.buffering-status;
-                            buffering-track: OnlineGlobal.loading;
-                            can-seek: PlaybackGlobal.can-seek;
-                            progress: PlaybackGlobal.progress;
-                            progress-secs: PlaybackGlobal.progress_secs;
-                            duration: PlaybackGlobal.duration;
-                            paused: PlaybackGlobal.paused;
-                            shuffle: PlaybackGlobal.shuffle;
-                            loop_mode: PlaybackGlobal.loop_mode;
-                            current_song: DisplayGlobal.current_song;
-                            album_image: DisplayGlobal.album_image;
-                            volume <=> PlaybackGlobal.volume;
                             change-progress(pos) => { root.change_progress(pos); root.focus(); }
                             toggle-play => { root.toggle_play(); }
                             play-next => { root.play_next(); }
@@ -405,38 +298,10 @@ export component MainWindow inherits Window {
                 height: 100%;
 
                 NowPlaying {
-                    width: 100%;
-                    height: 100%;
                     sliding: root.now-playing-sliding;
                     resting-open: root.now-playing-resting-open;
                     follow-seq: root.follow-lyrics-seq;
-                    album-image: DisplayGlobal.album_image;
-                    ambient-dark-image: DisplayGlobal.ambient_dark_image;
-                    ambient-light-image: DisplayGlobal.ambient_light_image;
-                    has-ambient-image: DisplayGlobal.has_ambient_image;
-                    current-song: DisplayGlobal.current_song;
-                    playlist: DisplayGlobal.playlist;
-                    lyrics: DisplayGlobal.lyrics;
-                    active-lyric-index: DisplayGlobal.active_lyric_index;
-                    active-word-index: DisplayGlobal.active_word_index;
-                    active-word-progress: DisplayGlobal.active_word_progress;
-                    active-karaoke-prefix: DisplayGlobal.active_karaoke_prefix;
-                    active-karaoke-prefix-space: DisplayGlobal.active_karaoke_prefix_space;
-                    active-karaoke-word: DisplayGlobal.active_karaoke_word;
-                    active-karaoke-word-space: DisplayGlobal.active_karaoke_word_space;
-                    active-karaoke-suffix: DisplayGlobal.active_karaoke_suffix;
                     show-playlist <=> root.show-playlist;
-                    buffering-status: OnlineGlobal.buffering-status;
-                    buffering-track: OnlineGlobal.loading;
-                    can-seek: PlaybackGlobal.can-seek;
-                    progress: PlaybackGlobal.progress;
-                    progress-secs: PlaybackGlobal.progress_secs;
-                    duration: PlaybackGlobal.duration;
-                    paused: PlaybackGlobal.paused;
-                    shuffle: PlaybackGlobal.shuffle;
-                    loop-mode: PlaybackGlobal.loop_mode;
-                    volume <=> PlaybackGlobal.volume;
-                    audio-quality: PlaybackGlobal.audio-quality;
                     dismiss => { root.set-now-playing(false); }
                     seek(pos) => { root.change_progress(pos); root.focus(); }
                     toggle-play => { root.toggle_play(); }
@@ -544,8 +409,6 @@ export component MainWindow inherits Window {
             accessible-action-default => { root.close(); }
 
             IconDisplay {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
                 icon: IconSet.X;
                 size: 14px;
                 stroke: Theme.text;

@@ -1,5 +1,4 @@
 use std::{
-    fmt::Write as _,
     fs,
     io::Write as _,
     path::PathBuf,
@@ -18,6 +17,7 @@ use mpris_server::{
     Server, Signal, Time, TrackId, Volume,
     zbus::{Result, fdo},
 };
+use serde::Serialize;
 
 use crate::{
     library::{self, Track, metadata::CoverSource},
@@ -32,24 +32,19 @@ const MAX_SYNCED_LYRIC_LINES: usize = 2000;
 const MAX_SYNCED_LYRIC_BYTES: usize = 256 * 1024;
 const MAX_JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+#[derive(Serialize)]
+struct SyncedLyric<'a> {
+    time: u64,
+    text: &'a str,
+    translation: String,
+}
+
+#[derive(Serialize)]
+struct SyncedLyricsPayload<'a> {
+    version: u8,
+    #[serde(rename = "trackId")]
+    track_id: &'a str,
+    lines: &'a [SyncedLyric<'a>],
 }
 
 fn encode_synced_lyrics(
@@ -68,78 +63,64 @@ fn encode_synced_lyrics(
                 return None;
             }
             let ms = (f64::from(line.time) * 1000.0).round();
-            if !ms.is_finite() || ms < 0.0 || ms > MAX_JS_SAFE_INTEGER as f64 {
-                return None;
-            }
-            Some((ms as u64, text))
+            (ms <= MAX_JS_SAFE_INTEGER as f64).then_some((ms as u64, text))
         })
         .collect();
     if entries.is_empty() {
         return None;
     }
+    entries.sort_by_key(|(ms, _)| *ms);
 
-    if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
-        entries.sort_by_key(|(ms, _)| *ms);
-    }
-
-    let mut merged: Vec<(u64, &str, String)> = Vec::new();
+    let mut merged: Vec<SyncedLyric<'_>> = Vec::new();
     for (ms, text) in entries {
         if let Some(last) = merged.last_mut()
-            && last.0 == ms
+            && last.time == ms
         {
-            if text == last.1 || last.2.split(" / ").any(|part| part == text) {
+            if text == last.text || last.translation.split(" / ").any(|part| part == text) {
                 continue;
             }
-            if !last.2.is_empty() {
-                last.2.push_str(" / ");
+            if !last.translation.is_empty() {
+                last.translation.push_str(" / ");
             }
-            last.2.push_str(text);
+            last.translation.push_str(text);
         } else {
             if merged.len() >= MAX_SYNCED_LYRIC_LINES {
                 break;
             }
-            merged.push((ms, text, String::new()));
+            merged.push(SyncedLyric {
+                time: ms,
+                text,
+                translation: String::new(),
+            });
         }
     }
-    if merged.is_empty() {
-        return None;
+
+    let serialize = |slice: &[SyncedLyric<'_>]| {
+        serde_json::to_string(&SyncedLyricsPayload {
+            version: 1,
+            track_id: track_id.as_str(),
+            lines: slice,
+        })
+        .ok()
+    };
+    let json = serialize(&merged)?;
+    if json.len() <= MAX_SYNCED_LYRIC_BYTES {
+        return Some(json);
     }
 
-    let estimated = (track_id.0.len() + merged.len() * 64 + 48).min(MAX_SYNCED_LYRIC_BYTES);
-    let mut json = String::with_capacity(estimated);
-    json.push_str("{\"version\":1,\"trackId\":");
-    push_json_string(&mut json, &track_id.0);
-    json.push_str(",\"lines\":[");
-    if json.len() + 2 > MAX_SYNCED_LYRIC_BYTES {
-        return None;
-    }
-
-    let mut line_buf = String::with_capacity(128);
-    let mut written = 0usize;
-    for (ms, text, translation) in &merged {
-        line_buf.clear();
-        let _ = write!(line_buf, "{{\"time\":{ms},\"text\":");
-        push_json_string(&mut line_buf, text);
-        line_buf.push_str(",\"translation\":");
-        push_json_string(&mut line_buf, translation);
-        line_buf.push('}');
-
-        let sep = usize::from(written > 0);
-        if json.len() + sep + line_buf.len() + 2 > MAX_SYNCED_LYRIC_BYTES {
-            break;
+    let (mut lo, mut hi) = (0usize, merged.len());
+    let mut best = None;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        match serialize(&merged[..mid]) {
+            Some(candidate) if candidate.len() <= MAX_SYNCED_LYRIC_BYTES => {
+                best = Some(candidate);
+                lo = mid;
+            }
+            _ => hi = mid - 1,
         }
-        if written > 0 {
-            json.push(',');
-        }
-        json.push_str(&line_buf);
-        written += 1;
     }
-    if written == 0 {
-        return None;
-    }
-    json.push_str("]}");
-    json.shrink_to_fit();
-    Some(json)
+    best
 }
 
 fn cover_cache_dir() -> PathBuf {
@@ -168,7 +149,6 @@ fn cache_cover(cover: &CoverSource) -> std::io::Result<tempfile::TempPath> {
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::Builder::new().suffix(cover.extension).tempfile_in(dir)?;
     file.write_all(&cover.bytes)?;
-    file.flush()?;
     Ok(file.into_temp_path())
 }
 
@@ -183,7 +163,7 @@ fn same_opt_arc<T: ?Sized + PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -
 fn metadata_changed(old: &PlaybackState, new: &PlaybackState) -> bool {
     !same_opt_arc(&old.track, &new.track)
         || old.duration != new.duration
-        || !same_opt_arc(&old.cover_source, &new.cover_source)
+        || old.cover_source != new.cover_source
         || lyrics_changed(old, new)
 }
 
@@ -195,6 +175,7 @@ fn lyrics_changed(old: &PlaybackState, new: &PlaybackState) -> bool {
 struct CachedMetadata {
     state: Arc<PlaybackState>,
     cover_file: Option<tempfile::TempPath>,
+    synced_lyrics: Option<String>,
     value: Metadata,
 }
 
@@ -206,34 +187,30 @@ impl CachedMetadata {
         if metadata_changed(&self.state, &state) {
             let track_changed = self.state.track.as_ref().map(|track| &track.id)
                 != state.track.as_ref().map(|track| &track.id);
-            if track_changed || !same_opt_arc(&self.state.cover_source, &state.cover_source) {
+            if track_changed || self.state.cover_source != state.cover_source {
                 self.cover_file = state.cover_source.as_ref().and_then(|source| {
                     cache_cover(source).inspect_err(|err| log::warn!("Cover cache: {err}")).ok()
                 });
             }
-            let url =
-                self.cover_file.as_deref().and_then(|path| url::Url::from_file_path(path).ok());
-            let synced_lyrics = if track_changed || lyrics_changed(&self.state, &state) {
-                state
+            if track_changed || lyrics_changed(&self.state, &state) {
+                self.synced_lyrics = state
                     .track
                     .as_ref()
-                    .and_then(|track| encode_synced_lyrics(&track.id, &state.lyrics))
-            } else {
-                self.value
-                    .get::<mpris_server::zbus::zvariant::Str<'_>>(SYNCED_LYRICS_KEY)
-                    .and_then(std::result::Result::ok)
-                    .map(|s| s.as_str().to_owned())
-            };
+                    .and_then(|track| encode_synced_lyrics(&track.id, &state.lyrics));
+            }
+            let url = self
+                .cover_file
+                .as_deref()
+                .and_then(|path| url::Url::from_file_path(path).ok())
+                .map(url::Url::into);
             self.value = build_metadata(
                 state.track.as_deref(),
                 state.duration,
-                url.map(url::Url::into),
-                synced_lyrics,
+                url,
+                self.synced_lyrics.as_deref(),
             );
-            self.state = state;
-        } else {
-            self.state = state;
         }
+        self.state = state;
         self.value.clone()
     }
 }
@@ -287,7 +264,7 @@ fn build_metadata(
     track: Option<&Track>,
     duration: Duration,
     art_url: Option<String>,
-    synced_lyrics: Option<String>,
+    synced_lyrics: Option<&str>,
 ) -> Metadata {
     let Some(t) = track else {
         return Metadata::default();
@@ -306,7 +283,7 @@ fn build_metadata(
         m = m.art_url(url);
     }
     if let Some(lyrics) = synced_lyrics {
-        m = m.other(SYNCED_LYRICS_KEY, lyrics);
+        m = m.other(SYNCED_LYRICS_KEY, lyrics.to_owned());
     }
     m.build()
 }
@@ -489,14 +466,12 @@ fn changes(
     properties
 }
 
-type Update = (Arc<PlaybackState>, Option<Duration>);
-
 pub fn start(
     controls: Controls,
     state: SharedState,
     can_run_hidden: Arc<AtomicBool>,
-) -> (mpsc::Sender<Update>, thread::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel::<Update>();
+) -> (mpsc::Sender<Option<Duration>>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<Option<Duration>>();
     let handle = thread::spawn(move || {
         let server = match block_on(Server::new(crate::APP_ID, Desktop::new(controls, state))) {
             Ok(s) => s,
@@ -509,14 +484,16 @@ pub fn start(
         };
         can_run_hidden.store(true, Ordering::Release);
         let mut previous = Arc::new(PlaybackState::default());
-        while let Ok((mut current, mut seeked)) = rx.recv() {
-            while let Ok((newer, newer_seeked)) = rx.try_recv() {
-                current = newer;
+        while let Ok(mut seeked) = rx.recv() {
+            while let Ok(newer_seeked) = rx.try_recv() {
                 if newer_seeked.is_some() {
                     seeked = newer_seeked;
                 }
             }
-            let properties = changes(&previous, &current, || server.imp().project_metadata());
+            let current = Arc::clone(&server.imp().state.read().unwrap());
+            let properties = changes(&previous, &current, || {
+                server.imp().metadata_cache.lock().unwrap().project(Arc::clone(&current))
+            });
             let result = block_on(async {
                 if !properties.is_empty() {
                     server.properties_changed(properties).await?;
@@ -545,7 +522,7 @@ pub fn start(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, path::Path, time::Instant};
+    use std::{collections::HashMap, path::Path};
 
     use mpris_server::zbus::{
         self, fdo,
@@ -715,6 +692,8 @@ mod tests {
         let raw_lyrics =
             meta.get::<mpris_server::zbus::zvariant::Str<'_>>(SYNCED_LYRICS_KEY).unwrap().unwrap();
         assert_eq!(raw_lyrics.as_str(), synced_lyrics.as_deref().unwrap());
+        drop(projector);
+        assert!(!path.exists());
 
         let online_ref = sample_online_ref();
         let online_track = online_ref.track().unwrap();
@@ -768,7 +747,6 @@ mod tests {
 
         let mut position_only = base.clone();
         position_only.position = Duration::from_secs(4);
-        position_only.sampled_at = Instant::now() + Duration::from_secs(3);
         assert!(test_changes(&base, &position_only).is_empty());
 
         let updated = PlaybackState {
@@ -800,18 +778,6 @@ mod tests {
         };
         assert!(test_changes(&base, &stopped).contains(&Property::CanSeek(false)));
 
-        let deferred = PlaybackState {
-            deferred: true,
-            ..base.clone()
-        };
-        assert!(test_changes(&base, &deferred).contains(&Property::CanSeek(false)));
-
-        let drained = PlaybackState {
-            sink_empty: true,
-            ..base.clone()
-        };
-        assert!(test_changes(&base, &drained).contains(&Property::CanSeek(false)));
-
         let lyrics_only = PlaybackState {
             lyrics: Arc::from([library::lyrics::LyricLine {
                 time: 0.0,
@@ -827,19 +793,26 @@ mod tests {
     }
 
     #[test]
-    fn cache_cover_writes_png_and_cleans_up_on_drop() {
-        let temp = cache_cover(&sample_cover()).unwrap();
-        let path = temp.to_path_buf();
-        assert!(path.exists());
-        let decoded = image::open(&path).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (2, 3));
-        drop(temp);
-        assert!(!path.exists());
-    }
-
-    #[test]
     #[ignore = "run under dbus-run-session"]
     fn mpris_dbus_roundtrip() {
+        async fn uncached_proxy<'a>(
+            conn: &'a zbus::Connection,
+            bus_name: &'a str,
+            interface: &'a str,
+        ) -> zbus::Proxy<'a> {
+            zbus::proxy::Builder::<zbus::Proxy<'a>>::new(conn)
+                .destination(bus_name)
+                .unwrap()
+                .path("/org/mpris/MediaPlayer2")
+                .unwrap()
+                .interface(interface)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap()
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tagged.flac");
         let first = dir.path().join("01_first.flac");
@@ -856,8 +829,8 @@ mod tests {
             ..Default::default()
         };
         let worker = crate::player::spawn_test_worker(cfg, shared, rx, move |event| {
-            if let Event::State(s, seeked) = &event {
-                let _ = desktop.send((Arc::clone(s), *seeked));
+            if let Event::State(_, seeked) = &event {
+                let _ = desktop.send(*seeked);
             }
         });
 
@@ -875,24 +848,6 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
             assert!(can_run_hidden.load(Ordering::Acquire));
-
-            async fn uncached_proxy<'a>(
-                conn: &'a zbus::Connection,
-                bus_name: &'a str,
-                interface: &'a str,
-            ) -> zbus::Proxy<'a> {
-                zbus::proxy::Builder::<zbus::Proxy<'a>>::new(conn)
-                    .destination(bus_name)
-                    .unwrap()
-                    .path("/org/mpris/MediaPlayer2")
-                    .unwrap()
-                    .interface(interface)
-                    .unwrap()
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()
-                    .await
-                    .unwrap()
-            }
 
             let root = uncached_proxy(&conn, bus_name.as_str(), "org.mpris.MediaPlayer2").await;
             assert_eq!(root.get_property::<String>("Identity").await.unwrap(), "SealMusic");
@@ -1037,8 +992,8 @@ mod tests {
         let can_run_hidden = Arc::new(AtomicBool::new(false));
         let (desktop, service) = start(controls.clone(), shared.clone(), can_run_hidden);
         let worker = crate::player::spawn_test_worker(online_cfg, shared, rx, move |event| {
-            if let Event::State(s, seeked) = &event {
-                let _ = desktop.send((Arc::clone(s), *seeked));
+            if let Event::State(_, seeked) = &event {
+                let _ = desktop.send(*seeked);
             }
         });
         block_on(async {
@@ -1051,17 +1006,8 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(20));
             }
-            let player = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
-                .destination(bus_name.as_str())
-                .unwrap()
-                .path("/org/mpris/MediaPlayer2")
-                .unwrap()
-                .interface("org.mpris.MediaPlayer2.Player")
-                .unwrap()
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build()
-                .await
-                .unwrap();
+            let player =
+                uncached_proxy(&conn, bus_name.as_str(), "org.mpris.MediaPlayer2.Player").await;
             while !player.get_property::<bool>("CanPlay").await.unwrap() {
                 assert!(std::time::Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(20));

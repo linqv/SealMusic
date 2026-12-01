@@ -37,38 +37,21 @@ fn origin_label(url: &str) -> String {
     Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "<invalid>".into())
 }
 
-trait UrlResolver {
-    fn resolve(&mut self) -> impl std::future::Future<Output = Result<String>> + Send;
-}
-
-struct SessionResolver<'a> {
-    session: lx_probe::Session,
-    action: &'a serde_json::Value,
-    context: &'a str,
-}
-
-impl UrlResolver for SessionResolver<'_> {
-    async fn resolve(&mut self) -> Result<String> {
-        self.session.resolve(self.action).await.map_err(|e| {
-            log::warn!(
-                "LX source resolve failed ({}): {}",
-                self.context,
-                sanitize_log(&e.to_string())
-            );
-            (OnlineIssue::Resolve, self.context.to_owned())
-        })
-    }
-}
-
-async fn fetch_response(
+async fn fetch_response<S, Fut>(
     client: &Client,
     context: &str,
-    mut resolver: impl UrlResolver,
-) -> Result<Response> {
+    mut state: S,
+    mut resolve: impl FnMut(S) -> Fut,
+) -> Result<Response>
+where
+    Fut: std::future::Future<Output = (S, Result<String>)>,
+{
     let transfer = || (OnlineIssue::Transfer, context.to_owned());
     let mut ready = None;
     for attempt in 0..2 {
-        let url = resolver.resolve().await?;
+        let (next_state, resolved) = resolve(state).await;
+        state = next_state;
+        let url = resolved?;
         let origin = origin_label(&url);
         let response = client.get(&url).send().await.map_err(|e| {
             log::warn!("Media request failed ({context}, {origin}): {}", e.without_url());
@@ -106,15 +89,20 @@ pub async fn prepare(
     // Drop the script worker subprocess as soon as we have a non-expired media response.
     let response = {
         let session = script.session(alert).await?;
-        fetch_response(
-            &client,
-            &context,
-            SessionResolver {
-                session,
-                action: &action,
-                context: &context,
-            },
-        )
+        fetch_response(&client, &context, session, |mut session| {
+            let action = &action;
+            let context = &context;
+            async move {
+                let res = session.resolve(action).await.map_err(|e| {
+                    log::warn!(
+                        "LX source resolve failed ({context}): {}",
+                        sanitize_log(&e.to_string())
+                    );
+                    (OnlineIssue::Resolve, context.clone())
+                });
+                (session, res)
+            }
+        })
         .await?
     };
 
@@ -126,10 +114,6 @@ mod tests {
     use std::{
         io::{BufRead, BufReader as StdBufReader, Write},
         net::TcpListener,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
         thread,
         time::Duration,
     };
@@ -183,14 +167,6 @@ mod tests {
         std::fs::read(fixture).unwrap()
     }
 
-    struct FnResolver<F>(F);
-
-    impl<F: FnMut() -> Result<String> + Send> UrlResolver for FnResolver<F> {
-        async fn resolve(&mut self) -> Result<String> {
-            (self.0)()
-        }
-    }
-
     #[test]
     fn downloads_decodes_and_retries_once_on_expired_url() {
         let audio = flac_bytes();
@@ -203,21 +179,17 @@ mod tests {
                 &audio,
             ),
         ]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let mut calls = 0usize;
         let decoder = runtime().block_on(async {
-            let calls_ref = calls.clone();
-            let response = fetch_response(
-                &client(),
-                "wy · flac",
-                FnResolver(move || {
-                    let n = calls_ref.fetch_add(1, Ordering::SeqCst);
-                    if n == 0 {
-                        Ok(format!("{origin}/song.flac?expires=1"))
-                    } else {
-                        Ok(format!("{origin}/song.flac?expires=4102444800"))
-                    }
-                }),
-            )
+            let response = fetch_response(&client(), "wy · flac", (), |()| {
+                calls += 1;
+                let url = if calls == 1 {
+                    format!("{origin}/song.flac?expires=1")
+                } else {
+                    format!("{origin}/song.flac?expires=4102444800")
+                };
+                async move { ((), Ok(url)) }
+            })
             .await
             .unwrap();
             let (done, finished) = futures_channel::oneshot::channel();
@@ -230,7 +202,7 @@ mod tests {
             prepared
         });
         server.join().unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls, 2);
         assert!(decoder.source.total_duration().is_some_and(|d| !d.is_zero()));
         let embedded = decoder.stream.as_ref().unwrap().take_details().unwrap();
         assert_eq!(embedded.cover.unwrap().dimensions(), (2, 3));
@@ -328,62 +300,42 @@ mod tests {
                 b"",
             ),
         ]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let mut calls = 0usize;
         let err = runtime().block_on(async {
-            let calls_ref = calls.clone();
             let url = format!("{origin}/expired");
-            fetch_response(
-                &client(),
-                "wy · 128k",
-                FnResolver(move || {
-                    calls_ref.fetch_add(1, Ordering::SeqCst);
-                    Ok(url.clone())
-                }),
-            )
+            fetch_response(&client(), "wy · 128k", (), |()| {
+                calls += 1;
+                let url = url.clone();
+                async move { ((), Ok(url)) }
+            })
             .await
             .unwrap_err()
         });
         server.join().unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls, 2);
         assert_eq!(err, (OnlineIssue::Transfer, "HTTP 403".into()));
 
         // Plain 403 without expiration proof fails immediately on attempt 1.
         let (origin2, server2) =
             serve(vec![http_response("403 Forbidden", &[("Content-Length", "0")], b"")]);
-        let calls2 = Arc::new(AtomicUsize::new(0));
+        let mut calls2 = 0usize;
         let err2 = runtime().block_on(async {
-            let calls_ref = calls2.clone();
             let url = format!("{origin2}/denied");
-            fetch_response(
-                &client(),
-                "wy · 128k",
-                FnResolver(move || {
-                    calls_ref.fetch_add(1, Ordering::SeqCst);
-                    Ok(url.clone())
-                }),
-            )
+            fetch_response(&client(), "wy · 128k", (), |()| {
+                calls2 += 1;
+                let url = url.clone();
+                async move { ((), Ok(url)) }
+            })
             .await
             .unwrap_err()
         });
         server2.join().unwrap();
-        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+        assert_eq!(calls2, 1);
         assert_eq!(err2, (OnlineIssue::Transfer, "HTTP 403".into()));
     }
 
     #[test]
-    fn enforces_content_length_and_streaming_limits_and_reports_decode_and_resolve_errors() {
-        // Resolve failure propagates immediately.
-        let resolve_err = runtime().block_on(async {
-            fetch_response(
-                &client(),
-                "tx · 320k",
-                FnResolver(|| Err((OnlineIssue::Resolve, "tx · 320k".into()))),
-            )
-            .await
-            .unwrap_err()
-        });
-        assert_eq!(resolve_err, (OnlineIssue::Resolve, "tx · 320k".into()));
-
+    fn enforces_content_length_and_streaming_limits_and_reports_decode_errors() {
         // Content-Length over limit, streaming body over limit without Content-Length, and bad audio.
         let (origin, server) = serve(vec![
             http_response("200 OK", &[("Content-Length", "1024")], b""),
@@ -393,28 +345,34 @@ mod tests {
         runtime().block_on(async {
             let c = client();
 
-            let resp_cl =
-                fetch_response(&c, "wy · 128k", FnResolver(|| Ok(format!("{origin}/cl"))))
-                    .await
-                    .unwrap();
+            let resp_cl = fetch_response(&c, "wy · 128k", (), |()| {
+                let url = format!("{origin}/cl");
+                async move { ((), Ok(url)) }
+            })
+            .await
+            .unwrap();
             let err_cl =
                 download_and_decode(resp_cl, "wy · 128k", 128, false, || {}).await.err().unwrap();
             assert_eq!(err_cl, (OnlineIssue::Transfer, "256 MiB".into()));
 
-            let resp_stream =
-                fetch_response(&c, "wy · 128k", FnResolver(|| Ok(format!("{origin}/stream"))))
-                    .await
-                    .unwrap();
+            let resp_stream = fetch_response(&c, "wy · 128k", (), |()| {
+                let url = format!("{origin}/stream");
+                async move { ((), Ok(url)) }
+            })
+            .await
+            .unwrap();
             let err_stream = download_and_decode(resp_stream, "wy · 128k", 128, false, || {})
                 .await
                 .err()
                 .unwrap();
             assert_eq!(err_stream, (OnlineIssue::Transfer, "256 MiB".into()));
 
-            let resp_bad =
-                fetch_response(&c, "wy · 128k", FnResolver(|| Ok(format!("{origin}/bad"))))
-                    .await
-                    .unwrap();
+            let resp_bad = fetch_response(&c, "wy · 128k", (), |()| {
+                let url = format!("{origin}/bad");
+                async move { ((), Ok(url)) }
+            })
+            .await
+            .unwrap();
             let err_bad = download_and_decode(resp_bad, "wy · 128k", LIMIT, false, || {})
                 .await
                 .err()

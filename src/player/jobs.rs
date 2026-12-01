@@ -1,12 +1,12 @@
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, Weak, mpsc},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
 
-use super::command::{PlayerCommand, Request};
+use super::command::{PlayerCommand, WeakControls};
 use crate::library::{
     Track, TrackId,
     metadata::{self, CoverSource, TrackDetails},
@@ -35,8 +35,8 @@ pub enum Completion {
 
 pub(super) struct OnDemandWorker<T> {
     shared: Arc<(Mutex<WorkerState<T>>, Condvar)>,
-    controls: Weak<mpsc::Sender<Request>>,
-    run: Arc<dyn Fn(T) -> Completion + Send + Sync>,
+    controls: WeakControls,
+    run: fn(T) -> Completion,
 }
 
 struct WorkerState<T> {
@@ -45,10 +45,7 @@ struct WorkerState<T> {
 }
 
 impl<T: Send + 'static> OnDemandWorker<T> {
-    fn new(
-        controls: Weak<mpsc::Sender<Request>>,
-        run: impl Fn(T) -> Completion + Send + Sync + 'static,
-    ) -> Self {
+    fn new(controls: WeakControls, run: fn(T) -> Completion) -> Self {
         Self {
             shared: Arc::new((
                 Mutex::new(WorkerState {
@@ -58,13 +55,13 @@ impl<T: Send + 'static> OnDemandWorker<T> {
                 Condvar::new(),
             )),
             controls,
-            run: Arc::new(run),
+            run,
         }
     }
 
-    pub fn send(&self, task: T) -> Result<(), ()> {
-        if self.controls.strong_count() == 0 {
-            return Err(());
+    pub fn send(&self, task: T) -> bool {
+        if !self.controls.is_alive() {
+            return false;
         }
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap();
@@ -72,14 +69,14 @@ impl<T: Send + 'static> OnDemandWorker<T> {
         state.latest = Some(task);
         if state.running {
             cv.notify_one();
-            return Ok(());
+            return true;
         }
         state.running = true;
         drop(state);
 
         let shared = Arc::clone(&self.shared);
         let controls = self.controls.clone();
-        let run = Arc::clone(&self.run);
+        let run = self.run;
         let spawned = thread::Builder::new()
             .name("media-job".into())
             .stack_size(WORKER_STACK_BYTES)
@@ -88,47 +85,27 @@ impl<T: Send + 'static> OnDemandWorker<T> {
                 loop {
                     let next = {
                         let mut state = lock.lock().unwrap();
-                        if let Some(task) = state.latest.take() {
-                            Some(task)
-                        } else {
+                        state.latest.take().or_else(|| {
                             let (mut state, _) =
                                 cv.wait_timeout(state, WORKER_IDLE_TIMEOUT).unwrap();
-                            match state.latest.take() {
-                                Some(task) => Some(task),
-                                None => {
-                                    state.running = false;
-                                    None
-                                }
-                            }
-                        }
+                            state.latest.take()
+                        })
                     };
                     let Some(task) = next else {
-                        crate::trim_allocator();
                         break;
                     };
-                    let done = run(task);
-                    let Some(tx) = controls.upgrade() else {
-                        lock.lock().unwrap().running = false;
-                        break;
-                    };
-                    if tx
-                        .send(Request {
-                            command: PlayerCommand::MediaDone(done),
-                            #[cfg(target_os = "linux")]
-                            reply: None,
-                        })
-                        .is_err()
-                    {
-                        lock.lock().unwrap().running = false;
+                    if !controls.send(PlayerCommand::MediaDone(run(task))) {
                         break;
                     }
                 }
+                lock.lock().unwrap().running = false;
             });
-        if spawned.is_err() {
+        if let Err(err) = spawned {
             lock.lock().unwrap().running = false;
-            return Err(());
+            log::error!("Could not spawn media worker: {err}");
+            return false;
         }
-        Ok(())
+        true
     }
 }
 
@@ -138,11 +115,10 @@ pub(super) struct MediaJobs {
 }
 
 impl MediaJobs {
-    pub fn new(controls: Weak<mpsc::Sender<Request>>) -> Self {
+    pub fn new(controls: WeakControls) -> Self {
         Self {
             scan: OnDemandWorker::new(controls.clone(), |scan: Scan| {
                 let tracks = scan::scan(&scan.dir);
-                crate::trim_allocator();
                 Completion::Scan(scan, tracks)
             }),
             details: OnDemandWorker::new(controls, |details| match details {

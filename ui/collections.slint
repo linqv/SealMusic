@@ -14,9 +14,9 @@ export global CollectionsGlobal {
     in property <[string]> names: [""];
     in property <int> selected;
     in property <[SongInfo]> songs;
-    in property <[string]> liked-tracks;
+    in property <int> likes-revision;
     in-out property <CollectionPickerAnchor> picker-anchor;
-    pure callback contains-track([string], string) -> bool;
+    pure callback is-liked-track(int, string) -> bool;
     callback select-collection(int);
     callback create-collection(string);
     callback toggle-like(string);
@@ -29,7 +29,11 @@ export global CollectionsGlobal {
     }
 
     public pure function is-liked(track: string) -> bool {
-        return track != "" && root.contains-track(root.liked-tracks, track);
+        return track != "" && root.is-liked-track(root.likes-revision, track);
+    }
+
+    public function open-picker(track: string, right: length, top: length, bottom: length) {
+        root.picker-anchor = { track: track, right: right, top: top, bottom: bottom };
     }
 }
 
@@ -55,8 +59,6 @@ component CollectionIconButton inherits Rectangle {
         }
     }
     IconDisplay {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
         icon: root.icon;
         size: 16px;
         stroke: root.active ? Theme.accent : Theme.text-secondary;
@@ -84,12 +86,12 @@ export component TrackActions inherits HorizontalLayout {
         icon: IconSet.ListPlus;
         label: @tr("Add to collection");
         clicked => {
-            CollectionsGlobal.picker-anchor = {
-                track: root.track,
-                right: self.absolute-position.x + self.width,
-                top: self.absolute-position.y,
-                bottom: self.absolute-position.y + self.height,
-            };
+            CollectionsGlobal.open-picker(
+                root.track,
+                self.absolute-position.x + self.width,
+                self.absolute-position.y,
+                self.absolute-position.y + self.height,
+            );
         }
     }
     if root.collection > 0: CollectionIconButton {
@@ -144,8 +146,6 @@ export component CollectionSelector inherits VerticalLayout {
                 Rectangle {
                     width: 20px;
                     IconDisplay {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
                         icon: IconSet.ListMusic;
                         size: 18px;
                         stroke: Theme.text-secondary;
@@ -164,7 +164,6 @@ export component CollectionSelector inherits VerticalLayout {
                 Rectangle {
                     width: 16px;
                     IconDisplay {
-                        y: (parent.height - self.height) / 2;
                         icon: root.expanded ? IconSet.ChevronDown : IconSet.ChevronRight;
                         size: 16px;
                         stroke: Theme.text-secondary.with-alpha(0.68);

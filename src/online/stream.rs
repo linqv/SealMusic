@@ -77,39 +77,8 @@ impl Seek for Reader {
     }
 }
 
-struct PosReader<'a> {
-    file: &'a File,
-    pos: u64,
-    len: u64,
-}
-
-impl Read for PosReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.len.saturating_sub(self.pos).min(buf.len() as u64) as usize;
-        if remaining == 0 {
-            return Ok(0);
-        }
-        let n = self.file.read_at(&mut buf[..remaining], self.pos)?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for PosReader<'_> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
-            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek offset"))?;
-        self.pos = target;
-        Ok(self.pos)
-    }
-}
-
 impl Cache {
-    fn open_file_decoder(&self, context: &str) -> Option<Decoder<io::BufReader<File>>> {
+    fn open_file(&self, context: &str) -> Option<File> {
         let mut file = match self.file.try_clone() {
             Ok(f) => f,
             Err(e) => {
@@ -121,6 +90,11 @@ impl Cache {
             log::warn!("Media tempfile rewind error ({context}): {e}");
             return None;
         }
+        Some(file)
+    }
+
+    fn open_file_decoder(&self, context: &str) -> Option<Decoder<io::BufReader<File>>> {
+        let file = self.open_file(context)?;
         match Decoder::try_from(file) {
             Ok(d) => Some(d),
             Err(e) => {
@@ -131,12 +105,10 @@ impl Cache {
     }
 
     fn probe_complete_file(&self, context: &str) {
-        let written = self.progress.lock().unwrap().written;
-        let mut embedded = metadata::read_details_from_reader(PosReader {
-            file: &self.file,
-            pos: 0,
-            len: written,
-        });
+        let mut embedded = self
+            .open_file(context)
+            .map(|file| metadata::read_details_from_reader(io::BufReader::new(file)))
+            .unwrap_or_default();
         let audio_quality = embedded.audio_quality.take();
         let embedded =
             (embedded.cover.is_some() || !embedded.lyrics.is_empty()).then_some(embedded);
@@ -275,66 +247,25 @@ async fn receive(
     context: &str,
 ) -> Result<()> {
     let transfer = || (OnlineIssue::Transfer, context.to_owned());
-    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    let writer_cache = Arc::clone(cache);
-    let writer = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        let mut offset = 0u64;
-        while let Some(buf) = chunk_rx.blocking_recv() {
-            writer_cache.file.write_all_at(&buf, offset)?;
-            offset += buf.len() as u64;
-            writer_cache.progress.lock().unwrap().written = offset;
-            writer_cache.changed.notify_all();
-        }
-        Ok(())
-    });
-
-    const BATCH_BYTES: usize = 64 * 1024;
-    let mut staged = Vec::new();
     let mut written = 0u64;
-    let mut primed_flushed = false;
-    let stream_res: Result<()> = async {
-        while let Some(chunk) = response.chunk().await.map_err(|e| {
-            log::warn!("Media stream error ({context}): {}", e.without_url());
-            transfer()
-        })? {
-            let len = chunk.len() as u64;
-            if len > limit - written {
-                log::warn!("Media download exceeded limit ({context})");
-                return Err((OnlineIssue::Transfer, "256 MiB".into()));
-            }
-            written += len;
-            staged.extend_from_slice(&chunk);
-            // Flush initial header bytes immediately so progressive decode starts without delay,
-            // then coalesce subsequent small TLS records into 64 KiB writes.
-            if !primed_flushed || staged.len() >= BATCH_BYTES {
-                primed_flushed = true;
-                let batch = std::mem::take(&mut staged);
-                if chunk_tx.send(batch).await.is_err() {
-                    return Err(transfer());
-                }
-            }
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        log::warn!("Media stream error ({context}): {}", e.without_url());
+        transfer()
+    })? {
+        let len = chunk.len() as u64;
+        if len > limit - written {
+            log::warn!("Media download exceeded limit ({context})");
+            return Err((OnlineIssue::Transfer, "256 MiB".into()));
         }
-        if !staged.is_empty() && chunk_tx.send(staged).await.is_err() {
+        if let Err(e) = cache.file.write_all_at(&chunk, written) {
+            log::warn!("Media tempfile write error ({context}): {e}");
             return Err(transfer());
         }
-        Ok(())
+        written += len;
+        cache.progress.lock().unwrap().written = written;
+        cache.changed.notify_all();
     }
-    .await;
-    drop(chunk_tx);
-
-    let write_res = writer
-        .await
-        .map_err(|e| {
-            log::warn!("Media write task failed ({context}): {e}");
-            transfer()
-        })
-        .and_then(|res| {
-            res.map_err(|e| {
-                log::warn!("Media tempfile write error ({context}): {e}");
-                transfer()
-            })
-        });
-    stream_res.and(write_res)
+    Ok(())
 }
 
 pub(super) async fn download_and_decode(
@@ -369,7 +300,7 @@ pub(super) async fn download_and_decode(
         if dest.progress.lock().unwrap().failure.is_none() {
             let cache = dest.clone();
             let probe_label = label.clone();
-            if super::details::run_cover_decode(move || cache.probe_complete_file(&probe_label))
+            if tokio::task::spawn_blocking(move || cache.probe_complete_file(&probe_label))
                 .await
                 .is_err()
             {

@@ -1,8 +1,10 @@
 import { Icon, IconDisplay, IconSet } from "@lucide";
 import { Slider } from "std-widgets.slint";
 import { LikeButton } from "collections.slint";
+import { OnlineGlobal } from "online.slint";
+import { DisplayGlobal, PlaybackGlobal } from "state.slint";
 import { Theme } from "theme.slint";
-import { LoopMode, SongInfo } from "types.slint";
+import { LoopMode } from "types.slint";
 
 export component PlaybackButton inherits Rectangle {
     in property <Icon> icon;
@@ -10,7 +12,6 @@ export component PlaybackButton inherits Rectangle {
     in property <length> icon-size: 16px;
     in property <bool> filled;
     in property <bool> active;
-    in property <bool> prominent;
     in property <bool> subtle;
     in property <bool> round;
     in property <bool> animate-transitions: true;
@@ -22,10 +23,10 @@ export component PlaybackButton inherits Rectangle {
     height: 36px;
     border-radius: root.round ? self.height / 2 : 8px;
     background: touch.pressed
-        ? (root.subtle || root.prominent ? Theme.text.with-alpha(0.18) : Theme.press)
+        ? (root.subtle ? Theme.text.with-alpha(0.18) : Theme.press)
         : touch.has-hover
-            ? (root.subtle || root.prominent ? Theme.text.with-alpha(0.12) : Theme.hover)
-            : (root.prominent ? Theme.text.with-alpha(0.11) : transparent);
+            ? (root.subtle ? Theme.text.with-alpha(0.12) : Theme.hover)
+            : transparent;
     animate background {
         duration: 120ms;
         enabled: root.animate-transitions;
@@ -38,13 +39,11 @@ export component PlaybackButton inherits Rectangle {
         icon: root.icon;
         size: root.icon-size;
         stroke: root.active
-            ? (root.icon-alpha >= 0.999 ? Theme.accent : Theme.accent.with-alpha(root.icon-alpha))
+            ? Theme.accent.with-alpha(root.icon-alpha)
             : root.filled || touch.has-hover
-                ? (root.icon-alpha >= 0.999 ? Theme.text : Theme.text.with-alpha(root.icon-alpha))
+                ? Theme.text.with-alpha(root.icon-alpha)
                 : Theme.text.with-alpha((root.subtle ? 0.52 : 0.6) * root.icon-alpha);
-        stroke-fill: root.filled
-            ? (root.icon-alpha >= 0.999 ? Theme.text : Theme.text.with-alpha(root.icon-alpha))
-            : transparent;
+        stroke-fill: root.filled ? Theme.text.with-alpha(root.icon-alpha) : transparent;
         stroke-width: root.filled ? 1.2 : 1.8;
     }
 
@@ -227,9 +226,6 @@ export component SeekBar inherits Rectangle {
 }
 
 export component TransportButtons inherits HorizontalLayout {
-    in property <bool> paused;
-    in property <bool> shuffle;
-    in property <LoopMode> loop-mode;
     in property <bool> expanded;
     in property <bool> animate-transitions: true;
     callback toggle-play();
@@ -239,21 +235,20 @@ export component TransportButtons inherits HorizontalLayout {
     callback switch-mode(LoopMode);
 
     height: root.expanded ? 48px : 40px;
-    alignment: center;
-    spacing: root.expanded ? max(4px, (root.width - 208px) / 4) : 6px;
+    alignment: root.expanded ? space-between : center;
+    spacing: root.expanded ? 4px : 6px;
 
     PlaybackButton {
         y: (parent.height - self.height) / 2;
         icon: IconSet.Shuffle;
-        icon-size: root.expanded ? 16px : 16px;
-        active: root.shuffle;
+        active: PlaybackGlobal.shuffle;
         subtle: root.expanded;
         round: root.expanded;
         animate-transitions: root.animate-transitions;
         label: @tr("Shuffle");
         accessible-checkable: true;
-        accessible-checked: root.shuffle;
-        clicked => { root.set-shuffle(!root.shuffle); }
+        accessible-checked: PlaybackGlobal.shuffle;
+        clicked => { root.set-shuffle(!PlaybackGlobal.shuffle); }
     }
     PlaybackButton {
         y: (parent.height - self.height) / 2;
@@ -270,14 +265,14 @@ export component TransportButtons inherits HorizontalLayout {
     }
     PlaybackButton {
         width: root.expanded ? 52px : 44px;
-        height: root.expanded ? 48px : root.height;
+        height: root.height;
         icon-size: root.expanded ? 30px : 23px;
         subtle: root.expanded;
         round: root.expanded;
-        icon: root.paused ? IconSet.Play : IconSet.Pause;
+        icon: PlaybackGlobal.paused ? IconSet.Play : IconSet.Pause;
         filled: true;
         animate-transitions: root.animate-transitions;
-        label: root.paused ? @tr("Play") : @tr("Pause");
+        label: PlaybackGlobal.paused ? @tr("Play") : @tr("Pause");
         clicked => { root.toggle-play(); }
     }
     PlaybackButton {
@@ -295,19 +290,18 @@ export component TransportButtons inherits HorizontalLayout {
     }
     PlaybackButton {
         y: (parent.height - self.height) / 2;
-        icon: root.loop-mode == LoopMode.Track ? IconSet.Repeat1 : IconSet.Repeat;
-        icon-size: root.expanded ? 16px : 16px;
-        active: root.loop-mode != LoopMode.None;
+        icon: PlaybackGlobal.loop_mode == LoopMode.Track ? IconSet.Repeat1 : IconSet.Repeat;
+        active: PlaybackGlobal.loop_mode != LoopMode.None;
         subtle: root.expanded;
         round: root.expanded;
         animate-transitions: root.animate-transitions;
-        label: root.loop-mode == LoopMode.Track ? @tr("Repeat track") : @tr("Repeat playlist");
+        label: PlaybackGlobal.loop_mode == LoopMode.Track ? @tr("Repeat track") : @tr("Repeat playlist");
         accessible-checkable: true;
-        accessible-checked: root.loop-mode != LoopMode.None;
+        accessible-checked: PlaybackGlobal.loop_mode != LoopMode.None;
         clicked => {
-            if root.loop-mode == LoopMode.Playlist {
+            if PlaybackGlobal.loop_mode == LoopMode.Playlist {
                 root.switch-mode(LoopMode.Track);
-            } else if root.loop-mode == LoopMode.Track {
+            } else if PlaybackGlobal.loop_mode == LoopMode.Track {
                 root.switch-mode(LoopMode.None);
             } else {
                 root.switch-mode(LoopMode.Playlist);
@@ -320,19 +314,6 @@ export component ControlPanel inherits Rectangle {
     height: 84px;
     background: Theme.surface;
 
-    in property <float> progress;
-    in property <int> progress-secs;
-    in property <bool> can-seek;
-    in property <string> buffering-status;
-    in property <string> buffering-track;
-    in property <float> duration;
-    in property <bool> paused;
-    in property <LoopMode> loop_mode;
-    in property <bool> shuffle;
-    in property <SongInfo> current_song;
-    in property <image> album_image;
-    in-out property <float> volume;
-
     callback change-progress(float);
     callback toggle-play();
     callback play-next();
@@ -343,14 +324,14 @@ export component ControlPanel inherits Rectangle {
     callback open-now-playing();
     pure callback format-duration(float) -> string;
 
-    private property <bool> has-track: root.current_song.id != "";
+    private property <bool> has-track: DisplayGlobal.current_song.id != "";
     private property <length> side-padding: 18px;
 
     HorizontalLayout {
         x: root.side-padding;
         y: (parent.height - self.height) / 2;
         width: min(270px, transport.x - self.x - 16px);
-        height: root.has-track && root.buffering-status != "" ? 64px : 48px;
+        height: root.has-track && OnlineGlobal.buffering-status != "" ? 64px : 48px;
         spacing: 4px;
 
         cover-button := Rectangle {
@@ -367,7 +348,8 @@ export component ControlPanel inherits Rectangle {
             Image {
                 width: 100%;
                 height: 100%;
-                source: root.has-track ? root.album_image : @image-url("cover.svg");
+                source: root.has-track && DisplayGlobal.album_image.width > 0
+                    ? DisplayGlobal.album_image : @image-url("cover.svg");
                 image-fit: cover;
             }
             Rectangle {
@@ -418,20 +400,20 @@ export component ControlPanel inherits Rectangle {
             alignment: center;
             padding-left: 8px;
             spacing: 2px;
-            if root.has-track || root.buffering-status == "": Text {
-                text: root.has-track ? root.current_song.song_name : @tr("No track selected");
+            if root.has-track || OnlineGlobal.buffering-status == "": Text {
+                text: root.has-track ? DisplayGlobal.current_song.song_name : @tr("No track selected");
                 font-weight: 600;
                 color: Theme.text;
                 overflow: elide;
             }
-            if root.buffering-status != "" || root.current_song.singer != "": Text {
-                text: root.buffering-status != "" ? root.buffering-status : root.current_song.singer;
+            if OnlineGlobal.buffering-status != "" || DisplayGlobal.current_song.singer != "": Text {
+                text: OnlineGlobal.buffering-status != "" ? OnlineGlobal.buffering-status : DisplayGlobal.current_song.singer;
                 font-size: 12px;
                 color: Theme.text.with-alpha(0.6);
                 overflow: elide;
             }
-            if root.buffering-status != "": Text {
-                text: root.buffering-track;
+            if OnlineGlobal.buffering-status != "": Text {
+                text: OnlineGlobal.loading;
                 font-size: 12px;
                 color: Theme.text;
                 overflow: elide;
@@ -440,7 +422,7 @@ export component ControlPanel inherits Rectangle {
 
         if root.has-track: LikeButton {
             y: (parent.height - self.height) / 2;
-            track: root.current_song.id;
+            track: DisplayGlobal.current_song.id;
         }
     }
 
@@ -451,9 +433,6 @@ export component ControlPanel inherits Rectangle {
         height: 60px;
 
         TransportButtons {
-            paused: root.paused;
-            shuffle: root.shuffle;
-            loop-mode: root.loop_mode;
             toggle-play => { root.toggle-play(); }
             play-next => { root.play-next(); }
             play-prev => { root.play-prev(); }
@@ -468,22 +447,22 @@ export component ControlPanel inherits Rectangle {
                 width: 36px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
-                text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : root.progress-secs);
+                text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs);
                 font-size: 11px;
                 color: Theme.text.with-alpha(0.6);
             }
             seek-bar := SeekBar {
                 horizontal-stretch: 1;
-                enabled: root.can-seek && root.duration > 0;
-                position: root.progress;
-                duration: root.duration;
-                track: root.current_song.id;
+                enabled: PlaybackGlobal.can-seek && PlaybackGlobal.duration > 0;
+                position: PlaybackGlobal.progress;
+                duration: PlaybackGlobal.duration;
+                track: DisplayGlobal.current_song.id;
                 seek(v) => { root.change-progress(v); }
             }
             Text {
                 width: 36px;
                 vertical-alignment: center;
-                text: root.duration > 0 ? root.format-duration(root.duration) : "–:––";
+                text: PlaybackGlobal.duration > 0 ? root.format-duration(PlaybackGlobal.duration) : "–:––";
                 font-size: 11px;
                 color: Theme.text.with-alpha(0.6);
             }
@@ -493,7 +472,7 @@ export component ControlPanel inherits Rectangle {
     VolumeButton {
         x: parent.width - self.width - root.side-padding;
         y: (parent.height - self.height) / 2;
-        volume <=> root.volume;
+        volume <=> PlaybackGlobal.volume;
         change-volume(v) => { root.change-volume(v); }
     }
 }

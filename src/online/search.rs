@@ -117,8 +117,8 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
                 .await
         }
         "tx" => {
-            let body = tx_request_body(query, page, &tx_search_id())?;
-            let sign = zzc_sign(&body)?;
+            let body = tx_request_body(query, page, &tx_search_id());
+            let sign = zzc_sign(&body);
             client
                 .post(TX_SEARCH_URL)
                 .timeout(timeout)
@@ -141,7 +141,7 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
                     "total": true,
                     "limit": PAGE_SIZE,
                 }),
-            )?;
+            );
             client
                 .post(WY_EAPI_URL)
                 .timeout(timeout)
@@ -158,7 +158,7 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
                 .unwrap_or_default()
                 .as_millis()
                 .to_string();
-            let (device_id, sign) = mg_sign(&time, query)?;
+            let (device_id, sign) = mg_sign(&time, query);
             client
                 .get(MG_SEARCH_URL)
                 .timeout(timeout)
@@ -255,6 +255,9 @@ fn collect_tracks(
     page: u32,
     mut map_row: impl FnMut(&Value, &mut Vec<Arc<Track>>),
 ) -> Result<SearchPage, ()> {
+    if total > 0 && rows.is_none() {
+        return Err(());
+    }
     let mut raw = Vec::new();
     for row in rows.into_iter().flatten().take(PAGE_SIZE as usize) {
         map_row(row, &mut raw);
@@ -273,11 +276,10 @@ fn collect_tracks(
 
 fn parse_kw(body: Value, page: u32) -> Result<SearchPage, ()> {
     let total = number(&body["TOTAL"]).ok_or(())?;
-    let rows = body["abslist"].as_array();
-    if total > 0 && (rows.is_none() || number(&body["SHOW"]) == Some(0)) {
+    if total > 0 && number(&body["SHOW"]) == Some(0) {
         return Err(());
     }
-    collect_tracks(rows, total, page, |row, out| {
+    collect_tracks(body["abslist"].as_array(), total, page, |row, out| {
         if let Some(track) = kw_track(row) {
             out.push(track);
         }
@@ -317,15 +319,13 @@ fn kw_track(row: &Value) -> Option<Arc<Track>> {
 }
 
 fn kw_row_img(row: &Value) -> Value {
-    if let Some(pic) = row["hts_MVPIC"].as_str().map(str::trim).filter(|s| !s.is_empty())
-        && (pic.starts_with("http://") || pic.starts_with("https://"))
-    {
+    if let Some(pic) = row["hts_MVPIC"].as_str().and_then(super::http_url) {
         return Value::String(pic.to_owned());
     }
     if let Some(short) = row["web_albumpic_short"].as_str().map(str::trim).filter(|s| !s.is_empty())
     {
-        if short.starts_with("http://") || short.starts_with("https://") {
-            return Value::String(short.to_owned());
+        if let Some(url) = super::http_url(short) {
+            return Value::String(url.to_owned());
         }
         let path = short
             .strip_prefix("120/")
@@ -342,11 +342,7 @@ fn parse_kg(body: Value, page: u32) -> Result<SearchPage, ()> {
     }
     let data = &body["data"];
     let total = number(&data["total"]).ok_or(())?;
-    let rows = data["lists"].as_array();
-    if total > 0 && rows.is_none() {
-        return Err(());
-    }
-    collect_tracks(rows, total, page, |row, out| {
+    collect_tracks(data["lists"].as_array(), total, page, |row, out| {
         if let Some(track) = kg_track(row) {
             out.push(track);
         }
@@ -394,9 +390,9 @@ fn kg_track(item: &Value) -> Option<Arc<Track>> {
     let img = item["Image"]
         .as_str()
         .or_else(|| item["trans_param"]["union_cover"].as_str())
-        .map(str::trim)
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .map(|s| Value::String(s.replace("{size}", "400")))
+        .map(|s| s.replace("{size}", "400"))
+        .and_then(|s| super::http_url(&s).map(str::to_owned))
+        .map(Value::String)
         .unwrap_or(Value::Null);
     OnlineTrack::from_info(json!({
         "source": "kg",
@@ -426,8 +422,8 @@ fn tx_search_id() -> String {
     format!("{guid:032X}{tail:05}")
 }
 
-fn tx_request_body(query: &str, page: u32, search_id: &str) -> Result<String, ()> {
-    serde_json::to_string(&json!({
+fn tx_request_body(query: &str, page: u32, search_id: &str) -> String {
+    json!({
         "comm": {
             "_channelid": "0",
             "_os_version": "6.2.9200-2",
@@ -457,11 +453,11 @@ fn tx_request_body(query: &str, page: u32, search_id: &str) -> Result<String, ()
                 "searchid": search_id,
             },
         },
-    }))
-    .map_err(|_| ())
+    })
+    .to_string()
 }
 
-fn zzc_sign(text: &str) -> Result<String, ()> {
+fn zzc_sign(text: &str) -> String {
     const PART_1_INDEXES: [usize; 8] = [23, 14, 6, 36, 16, 40, 7, 19];
     const PART_2_INDEXES: [usize; 8] = [16, 1, 32, 12, 19, 27, 8, 5];
     const SCRAMBLE_VALUES: [u8; 20] = [
@@ -478,7 +474,7 @@ fn zzc_sign(text: &str) -> Result<String, ()> {
     let part3: Vec<u8> = SCRAMBLE_VALUES.iter().zip(digest.iter()).map(|(&a, &b)| a ^ b).collect();
     let b64: String =
         BASE64.encode(part3).chars().filter(|c| !matches!(c, '/' | '+' | '=')).collect();
-    Ok(format!("zzc{part1}{b64}{part2}").to_ascii_lowercase())
+    format!("zzc{part1}{b64}{part2}").to_ascii_lowercase()
 }
 
 fn parse_tx(body: Value, page: u32) -> Result<SearchPage, ()> {
@@ -491,11 +487,7 @@ fn parse_tx(body: Value, page: u32) -> Result<SearchPage, ()> {
     }
     let data = &req["data"];
     let total = number(&data["meta"]["sum"]).ok_or(())?;
-    let rows = data["body"]["song"]["list"].as_array();
-    if total > 0 && rows.is_none() {
-        return Err(());
-    }
-    collect_tracks(rows, total, page, |row, out| {
+    collect_tracks(data["body"]["song"]["list"].as_array(), total, page, |row, out| {
         if let Some(track) = tx_track(row) {
             out.push(track);
         }
@@ -567,15 +559,15 @@ fn tx_track(item: &Value) -> Option<Arc<Track>> {
     .ok()
 }
 
-pub(super) fn wy_eapi(url: &str, object: &Value) -> Result<String, ()> {
+pub(super) fn wy_eapi(url: &str, object: &Value) -> String {
     const EAPI_KEY: &[u8; 16] = b"e82ckenh8dichen8";
-    let text = serde_json::to_string(object).map_err(|_| ())?;
+    let text = object.to_string();
     let message = format!("nobody{url}use{text}md5forencrypt");
     let digest = md5_hex(message.as_bytes());
     let data = format!("{url}-36cd479b6b5-{text}-36cd479b6b5-{digest}");
-    let encrypted =
-        aes_encrypt(AesMode::Aes128Ecb, EAPI_KEY, &[], data.as_bytes()).map_err(|_| ())?;
-    Ok(encrypted.iter().map(|b| format!("{b:02X}")).collect())
+    let encrypted = aes_encrypt(AesMode::Aes128Ecb, EAPI_KEY, &[], data.as_bytes())
+        .expect("static 16-byte AES-128 key");
+    encrypted.iter().map(|b| format!("{b:02X}")).collect()
 }
 
 fn parse_wy(body: Value, page: u32) -> Result<SearchPage, ()> {
@@ -584,11 +576,7 @@ fn parse_wy(body: Value, page: u32) -> Result<SearchPage, ()> {
     }
     let data = &body["data"];
     let total = number(&data["totalCount"]).unwrap_or_default();
-    let rows = data["resources"].as_array();
-    if total > 0 && rows.is_none() {
-        return Err(());
-    }
-    collect_tracks(rows, total, page, |row, out| {
+    collect_tracks(data["resources"].as_array(), total, page, |row, out| {
         if let Some(track) = wy_track(row) {
             out.push(track);
         }
@@ -633,11 +621,11 @@ fn wy_track(entry: &Value) -> Option<Arc<Track>> {
     .ok()
 }
 
-fn mg_sign(time: &str, query: &str) -> Result<(&'static str, String), ()> {
+fn mg_sign(time: &str, query: &str) -> (&'static str, String) {
     const DEVICE_ID: &str = "963B7AA0D21511ED807EE5846EC87D20";
     const SIG_MD5: &str = "6cdc72a439cef99a3418d2a78aa28c73";
     let raw = format!("{query}{SIG_MD5}yyapp2d16148780a1dcc7408e06336b98cfd50{DEVICE_ID}{time}");
-    Ok((DEVICE_ID, md5_hex(raw.as_bytes())))
+    (DEVICE_ID, md5_hex(raw.as_bytes()))
 }
 
 fn parse_mg(body: Value, page: u32) -> Result<SearchPage, ()> {
@@ -653,11 +641,7 @@ fn parse_mg(body: Value, page: u32) -> Result<SearchPage, ()> {
         });
     }
     let total = number(&data["totalCount"]).unwrap_or_default();
-    let rows = data["resultList"].as_array();
-    if total > 0 && rows.is_none() {
-        return Err(());
-    }
-    collect_tracks(rows, total, page, |group, out| {
+    collect_tracks(data["resultList"].as_array(), total, page, |group, out| {
         if let Some(items) = group.as_array() {
             out.extend(items.iter().filter_map(mg_track));
         } else if let Some(track) = mg_track(group) {
@@ -719,17 +703,46 @@ pub(super) fn normalize_mg_img(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_owned());
-    }
-    if trimmed.starts_with("//") {
-        return Some(format!("https:{trimmed}"));
-    }
-    if trimmed.starts_with('/') {
-        Some(format!("http://d.musicapp.migu.cn{trimmed}"))
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("http://d.musicapp.migu.cn{trimmed}")
     } else {
-        Some(format!("http://d.musicapp.migu.cn/{trimmed}"))
+        format!("http://d.musicapp.migu.cn/{trimmed}")
+    };
+    super::http_url(&candidate).map(str::to_owned)
+}
+
+pub(super) fn mg_cover_urls(data: &Value, list_keys: &[&str]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut push = |url: String| {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    };
+    for &list_key in list_keys {
+        let Some(items) = data[list_key].as_array() else {
+            continue;
+        };
+        let item_url = |item: &Value| {
+            item["img"].as_str().or_else(|| item["imgUrl"].as_str()).and_then(normalize_mg_img)
+        };
+        for preferred in ["03", "02", "01"] {
+            if let Some(url) = items
+                .iter()
+                .find(|item| item["imgSizeType"].as_str() == Some(preferred))
+                .and_then(item_url)
+            {
+                push(url);
+            }
+        }
+        for url in items.iter().rev().filter_map(item_url) {
+            push(url);
+        }
     }
+    urls
 }
 
 fn mg_row_img(data: &Value) -> Value {
@@ -738,29 +751,11 @@ fn mg_row_img(data: &Value) -> Value {
             return Value::String(url);
         }
     }
-    for list_key in ["imgItems", "albumImgs"] {
-        if let Some(items) = data[list_key].as_array() {
-            for preferred in ["03", "02", "01"] {
-                if let Some(url) = items
-                    .iter()
-                    .find(|item| item["imgSizeType"].as_str() == Some(preferred))
-                    .and_then(|item| item["img"].as_str().or_else(|| item["imgUrl"].as_str()))
-                    .and_then(normalize_mg_img)
-                {
-                    return Value::String(url);
-                }
-            }
-            if let Some(url) = items
-                .iter()
-                .rev()
-                .filter_map(|item| item["img"].as_str().or_else(|| item["imgUrl"].as_str()))
-                .find_map(normalize_mg_img)
-            {
-                return Value::String(url);
-            }
-        }
-    }
-    Value::Null
+    mg_cover_urls(data, &["imgItems", "albumImgs"])
+        .into_iter()
+        .next()
+        .map(Value::String)
+        .unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
@@ -1025,15 +1020,15 @@ mod tests {
     #[test]
     fn signing_and_encryption_helpers_match_protocol_vectors() {
         assert_eq!(
-            zzc_sign(r#"{"comm":{"ct":"19"}}"#).unwrap(),
+            zzc_sign(r#"{"comm":{"ct":"19"}}"#),
             "zzc790be3fkydls8wd25ty3g8tneo6yjymkea23f3fe"
         );
-        let eapi = wy_eapi(WY_SEARCH_PATH, &json!({"keyword": "Fade"})).unwrap();
+        let eapi = wy_eapi(WY_SEARCH_PATH, &json!({"keyword": "Fade"}));
         assert_eq!(
             eapi,
             "74A595527B7A1647174ADDB4F261E92F180F42F921F98E9D338C60DB20AF499CEA90E95FB2FDA117A0B5D8175C2F21E58373E20335FCAEFFFC254767452001FFDF6EEAFA9293AF7C6CC8E718741466295D866F31B4216E541BBA1515A215FEE8D76CFF0E76938EACAEF61FE01DBA83EB"
         );
-        let (device_id, sign) = mg_sign("1700000000000", "Fade").unwrap();
+        let (device_id, sign) = mg_sign("1700000000000", "Fade");
         assert_eq!(device_id, "963B7AA0D21511ED807EE5846EC87D20");
         assert_eq!(sign.len(), 32);
     }

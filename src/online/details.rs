@@ -1,6 +1,6 @@
 //! Online track cover art and lyrics fetching across the 5 LX platforms
 //! (`kw`, `kg`, `tx`, `wy`, `mg`), adapted from LX Music Desktop / lx-mygomusic.
-use std::{io::Read, time::Duration};
+use std::{borrow::Cow, collections::HashSet, io::Read, time::Duration};
 
 use base64::{
     Engine as _, alphabet,
@@ -9,12 +9,11 @@ use base64::{
 use flate2::read::ZlibDecoder;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use tokio::{sync::Semaphore, task::JoinError};
-use url::Url;
+use tokio::sync::OnceCell;
 
 use super::{
-    API_BODY_LIMIT, OnlineTrack, decode_html, id_string, read_bounded,
-    search::{DESKTOP_UA, normalize_mg_img, number, wy_eapi},
+    API_BODY_LIMIT, OnlineTrack, decode_html, http_url, id_string, read_bounded,
+    search::{DESKTOP_UA, mg_cover_urls, normalize_mg_img, number, wy_eapi},
 };
 use crate::library::{
     lyrics::{LyricLine, LyricWord, parse_lyrics},
@@ -22,7 +21,6 @@ use crate::library::{
 };
 
 const COVER_LIMIT: usize = 4 * 1024 * 1024;
-static COVER_DECODE_SLOT: Semaphore = Semaphore::const_new(1);
 const ZLIB_LIMIT: usize = 4 * 1024 * 1024;
 const KW_XOR_KEY: &[u8] = b"yeelion";
 const KG_KRC_KEY: [u8; 16] = [
@@ -37,52 +35,42 @@ const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
 );
 
 struct Endpoints {
-    kw_pic: String,
-    kw_mobi: String,
-    kw_h5: String,
-    kg_privilege: String,
-    kg_song_info: String,
-    kg_singer_pic: String,
-    kg_lyric_search: String,
-    kg_lyric_download: String,
-    tx_musicu: String,
-    tx_fcg_lyric: String,
-    tx_pic_base: String,
-    wy_lyric: String,
-    wy_detail: String,
-    mg_resource: String,
-    mg_pic: String,
-    mg_lyric: String,
+    kw_pic: Cow<'static, str>,
+    kw_mobi: Cow<'static, str>,
+    kw_h5: Cow<'static, str>,
+    kg_privilege: Cow<'static, str>,
+    kg_song_info: Cow<'static, str>,
+    kg_singer_pic: Cow<'static, str>,
+    kg_lyric_search: Cow<'static, str>,
+    kg_lyric_download: Cow<'static, str>,
+    tx_musicu: Cow<'static, str>,
+    tx_fcg_lyric: Cow<'static, str>,
+    tx_pic_base: Cow<'static, str>,
+    wy_lyric: Cow<'static, str>,
+    wy_detail: Cow<'static, str>,
+    mg_resource: Cow<'static, str>,
+    mg_pic: Cow<'static, str>,
+    mg_lyric: Cow<'static, str>,
 }
 
-impl Endpoints {
-    fn production() -> Self {
-        Self {
-            kw_pic: "http://artistpicserver.kuwo.cn/pic.web".into(),
-            kw_mobi: "http://mlyric.kuwo.cn/mobi.s".into(),
-            kw_h5: "https://m.kuwo.cn/newh5/singles/songinfoandlrc".into(),
-            kg_privilege: "http://media.store.kugou.com/v1/get_res_privilege".into(),
-            kg_song_info: "http://m.kugou.com/app/i/getSongInfo.php".into(),
-            kg_singer_pic: "http://tools.mobile.kugou.com/api/v1/singer_header/get_by_hash".into(),
-            kg_lyric_search: "http://lyrics.kugou.com/search".into(),
-            kg_lyric_download: "http://lyrics.kugou.com/download".into(),
-            tx_musicu: "https://u.y.qq.com/cgi-bin/musicu.fcg".into(),
-            tx_fcg_lyric: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg".into(),
-            tx_pic_base: "https://y.gtimg.cn/music/photo_new".into(),
-            wy_lyric: "https://interface3.music.163.com/eapi/song/lyric/v1".into(),
-            wy_detail: "https://interface3.music.163.com/eapi/v3/song/detail".into(),
-            mg_resource: "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do".into(),
-            mg_pic: "https://music.migu.cn/v3/api/music/audioPlayer/getSongPic".into(),
-            mg_lyric: "https://music.migu.cn/v3/api/music/audioPlayer/getLyric".into(),
-        }
-    }
-}
-
-fn as_http_url(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let url = Url::parse(trimmed).ok()?;
-    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then_some(trimmed)
-}
+const PRODUCTION_ENDPOINTS: Endpoints = Endpoints {
+    kw_pic: Cow::Borrowed("http://artistpicserver.kuwo.cn/pic.web"),
+    kw_mobi: Cow::Borrowed("http://mlyric.kuwo.cn/mobi.s"),
+    kw_h5: Cow::Borrowed("https://m.kuwo.cn/newh5/singles/songinfoandlrc"),
+    kg_privilege: Cow::Borrowed("http://media.store.kugou.com/v1/get_res_privilege"),
+    kg_song_info: Cow::Borrowed("http://m.kugou.com/app/i/getSongInfo.php"),
+    kg_singer_pic: Cow::Borrowed("http://tools.mobile.kugou.com/api/v1/singer_header/get_by_hash"),
+    kg_lyric_search: Cow::Borrowed("http://lyrics.kugou.com/search"),
+    kg_lyric_download: Cow::Borrowed("http://lyrics.kugou.com/download"),
+    tx_musicu: Cow::Borrowed("https://u.y.qq.com/cgi-bin/musicu.fcg"),
+    tx_fcg_lyric: Cow::Borrowed("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg"),
+    tx_pic_base: Cow::Borrowed("https://y.gtimg.cn/music/photo_new"),
+    wy_lyric: Cow::Borrowed("https://interface3.music.163.com/eapi/song/lyric/v1"),
+    wy_detail: Cow::Borrowed("https://interface3.music.163.com/eapi/v3/song/detail"),
+    mg_resource: Cow::Borrowed("https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do"),
+    mg_pic: Cow::Borrowed("https://music.migu.cn/v3/api/music/audioPlayer/getSongPic"),
+    mg_lyric: Cow::Borrowed("https://music.migu.cn/v3/api/music/audioPlayer/getLyric"),
+};
 
 async fn fetch_bytes(req: RequestBuilder, limit: usize) -> Option<Vec<u8>> {
     let response =
@@ -103,16 +91,84 @@ async fn fetch_json(req: RequestBuilder) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(super) async fn run_cover_decode<T: Send + 'static>(
-    decode: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, JoinError> {
-    let permit = COVER_DECODE_SLOT.acquire().await.expect("cover decode slot is never closed");
-    tokio::task::spawn_blocking(move || {
-        // A blocking decode can keep running after its awaiting task is cancelled.
-        let _permit = permit;
-        decode()
-    })
-    .await
+fn kg_lyric_req(client: &Client, url: &str) -> RequestBuilder {
+    client
+        .get(url)
+        .header("KG-RC", "1")
+        .header("KG-THash", "expand_search_manager.cpp:852736169:451")
+        .header("User-Agent", KG_UA)
+}
+
+fn mg_app_headers(req: RequestBuilder) -> RequestBuilder {
+    req.header("Referer", "https://app.c.nf.migu.cn/")
+        .header("User-Agent", MG_UA)
+        .header("channel", "0146921")
+}
+
+async fn tx_musicu_post(client: &Client, endpoints: &Endpoints, req_body: Value) -> Option<Value> {
+    let body = fetch_json(
+        client
+            .post(endpoints.tx_musicu.as_ref())
+            .header("Referer", "https://y.qq.com")
+            .header("User-Agent", TX_UA)
+            .json(&json!({
+                "comm": {"ct": "19", "cv": "1859", "uin": "0"},
+                "req": req_body,
+            })),
+    )
+    .await?;
+    (number(&body["code"]) == Some(0) && number(&body["req"]["code"]) == Some(0)).then_some(body)
+}
+
+async fn wy_eapi_post(client: &Client, url: &str, path: &str, payload: &Value) -> Option<Value> {
+    let params = wy_eapi(path, payload);
+    let body = fetch_json(
+        client
+            .post(url)
+            .header("origin", "https://music.163.com")
+            .header("User-Agent", DESKTOP_UA)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("params={params}")),
+    )
+    .await?;
+    (number(&body["code"]) == Some(200)).then_some(body)
+}
+
+async fn fetch_kw_h5<'a>(
+    client: &Client,
+    endpoints: &Endpoints,
+    songmid: &str,
+    cache: &'a OnceCell<Option<Value>>,
+) -> Option<&'a Value> {
+    cache
+        .get_or_init(|| {
+            fetch_json(
+                client
+                    .get(endpoints.kw_h5.as_ref())
+                    .query(&[("musicId", songmid)])
+                    .header("User-Agent", DESKTOP_UA),
+            )
+        })
+        .await
+        .as_ref()
+}
+
+async fn fetch_mg_resource<'a>(
+    client: &Client,
+    endpoints: &Endpoints,
+    resource_id: &str,
+    cache: &'a OnceCell<Option<Value>>,
+) -> Option<&'a Value> {
+    cache
+        .get_or_init(|| {
+            fetch_json(
+                mg_app_headers(client.post(endpoints.mg_resource.as_ref()))
+                    .query(&[("resourceType", "2")])
+                    .form(&[("resourceId", resource_id)]),
+            )
+        })
+        .await
+        .as_ref()
 }
 
 pub(super) async fn fetch_cover(
@@ -120,21 +176,19 @@ pub(super) async fn fetch_cover(
     url: &str,
     referer: Option<&str>,
 ) -> Option<TrackDetails> {
-    let url = as_http_url(url)?;
+    let url = http_url(url)?;
     let mut req = client.get(url).header("User-Agent", DESKTOP_UA);
     if let Some(referer) = referer {
         req = req.header("Referer", referer);
     }
     let bytes = fetch_bytes(req, COVER_LIMIT).await?;
-    run_cover_decode(move || TrackDetails::from_cover_bytes(&bytes)).await.ok()?
+    tokio::task::spawn_blocking(move || TrackDetails::from_cover_bytes(&bytes)).await.ok()?
 }
 
 pub fn inline_details(reference: &OnlineTrack) -> TrackDetails {
     let info = reference.info();
-    let lyrics = info["lrc"]
-        .as_str()
-        .map(|raw| parse_lyrics(&fix_colon_time_labels(&decode_html(&normalize_lrc(raw)))))
-        .unwrap_or_default();
+    let lyrics =
+        info["lrc"].as_str().map(|raw| parse_lyrics(&decode_html(raw))).unwrap_or_default();
     TrackDetails {
         lyrics,
         ..Default::default()
@@ -147,24 +201,7 @@ pub async fn fetch_details(
     need_lyrics: bool,
 ) -> Option<TrackDetails> {
     let client = super::api_client()?;
-    fetch_details_parts(&client, &Endpoints::production(), reference, need_cover, need_lyrics).await
-}
-
-#[cfg(test)]
-async fn fetch_details_with(
-    client: &Client,
-    endpoints: &Endpoints,
-    reference: &OnlineTrack,
-    details: TrackDetails,
-) -> Option<TrackDetails> {
-    fetch_details_parts(
-        client,
-        endpoints,
-        reference,
-        details.cover.is_none(),
-        details.lyrics.is_empty(),
-    )
-    .await
+    fetch_details_parts(&client, &PRODUCTION_ENDPOINTS, reference, need_cover, need_lyrics).await
 }
 
 async fn fetch_details_parts(
@@ -180,17 +217,18 @@ async fn fetch_details_parts(
         return None;
     }
 
+    let shared = OnceCell::<Option<Value>>::new();
     let (cover, lyrics) = tokio::join!(
         async {
             if need_cover {
-                resolve_and_fetch_cover(client, endpoints, source, &info).await
+                resolve_and_fetch_cover(client, endpoints, source, &info, &shared).await
             } else {
                 None
             }
         },
         async {
             if need_lyrics {
-                resolve_lyrics(client, endpoints, source, &info).await
+                resolve_lyrics(client, endpoints, source, &info, &shared).await
             } else {
                 Vec::new()
             }
@@ -224,27 +262,13 @@ fn zlib_decompress(input: &[u8]) -> Option<Vec<u8>> {
     (out.len() <= ZLIB_LIMIT).then_some(out)
 }
 
-fn normalize_lrc(raw: &str) -> String {
-    raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n").trim().to_owned()
-}
-
-fn format_ms(ms: u64, pad3: bool) -> String {
-    let frac = ms % 1000;
-    let total_secs = ms / 1000;
-    let minutes = total_secs / 60;
-    let seconds = total_secs % 60;
-    if pad3 {
-        format!("[{minutes:02}:{seconds:02}.{frac:03}]")
+fn normalize_lrc(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.contains('\r') {
+        Cow::Owned(trimmed.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
-        format!("[{minutes:02}:{seconds:02}.{:02}]", frac / 10)
+        Cow::Borrowed(trimmed)
     }
-}
-
-fn format_seconds(secs: f64) -> Option<String> {
-    if !secs.is_finite() || secs < 0.0 {
-        return None;
-    }
-    Some(format_ms((secs * 1000.0).round() as u64, false))
 }
 
 fn parse_time_ms(label: &str) -> Option<u64> {
@@ -270,11 +294,11 @@ fn combine_lyrics(primary: &str, translation: &str) -> Vec<LyricLine> {
     if primary_lines.is_empty() {
         return Vec::new();
     }
-    let translation = normalize_lrc(translation);
-    if translation.is_empty() {
+    let trans_lines = parse_lyrics(translation);
+    if trans_lines.is_empty() {
         return primary_lines;
     }
-    parse_lyrics(&format!("{primary}\n{translation}"))
+    merge_timed_and_translations(primary_lines, trans_lines)
 }
 
 // --- Cover art resolution ---
@@ -298,7 +322,7 @@ fn normalize_kg_img(raw: &str, size: &str) -> Option<String> {
         trimmed.to_owned()
     };
     let replaced = with_scheme.replace("{size}", size);
-    as_http_url(&replaced).map(str::to_owned)
+    http_url(&replaced).map(str::to_owned)
 }
 
 async fn resolve_and_fetch_cover(
@@ -306,6 +330,7 @@ async fn resolve_and_fetch_cover(
     endpoints: &Endpoints,
     source: &str,
     info: &Value,
+    shared: &OnceCell<Option<Value>>,
 ) -> Option<TrackDetails> {
     let referer = cover_referer(source);
     let mut tried = Vec::new();
@@ -314,7 +339,7 @@ async fn resolve_and_fetch_cover(
         let candidate = match source {
             "kg" => normalize_kg_img(raw, "400"),
             "mg" => normalize_mg_img(raw),
-            _ => as_http_url(raw).map(str::to_owned),
+            _ => http_url(raw).map(str::to_owned),
         };
         if let Some(url) = candidate {
             if let Some(img) = fetch_cover(client, &url, referer).await {
@@ -325,11 +350,11 @@ async fn resolve_and_fetch_cover(
     }
 
     let candidates = match source {
-        "kw" => resolve_kw_cover_urls(client, endpoints, info).await,
+        "kw" => resolve_kw_cover_urls(client, endpoints, info, shared).await,
         "kg" => resolve_kg_cover_urls(client, endpoints, info).await,
         "tx" => resolve_tx_cover_urls(client, endpoints, info, &tried).await,
         "wy" => resolve_wy_cover_urls(client, endpoints, info).await,
-        "mg" => resolve_mg_cover_urls(client, endpoints, info).await,
+        "mg" => resolve_mg_cover_urls(client, endpoints, info, shared).await,
         _ => Vec::new(),
     };
 
@@ -349,12 +374,13 @@ async fn resolve_kw_cover_urls(
     client: &Client,
     endpoints: &Endpoints,
     info: &Value,
+    shared: &OnceCell<Option<Value>>,
 ) -> Vec<String> {
     let Some(songmid) = id_string(&info["songmid"]) else {
         return Vec::new();
     };
     let mut urls = Vec::new();
-    if let Some(text) = fetch_text(client.get(&endpoints.kw_pic).query(&[
+    if let Some(text) = fetch_text(client.get(endpoints.kw_pic.as_ref()).query(&[
         ("corp", "kuwo"),
         ("type", "rid_pic"),
         ("pictype", "url"),
@@ -366,23 +392,17 @@ async fn resolve_kw_cover_urls(
     {
         let trimmed = text.trim();
         if trimmed != "NO_PIC"
-            && let Some(url) = as_http_url(trimmed)
+            && let Some(url) = http_url(trimmed)
         {
             urls.push(url.to_owned());
         }
     }
     if urls.is_empty()
-        && let Some(body) = fetch_json(
-            client
-                .get(&endpoints.kw_h5)
-                .query(&[("musicId", songmid.as_str())])
-                .header("User-Agent", DESKTOP_UA),
-        )
-        .await
+        && let Some(body) = fetch_kw_h5(client, endpoints, &songmid, shared).await
     {
         let songinfo = &body["data"]["songinfo"];
         for key in ["pic", "albumpic"] {
-            if let Some(url) = songinfo[key].as_str().and_then(as_http_url) {
+            if let Some(url) = songinfo[key].as_str().and_then(http_url) {
                 urls.push(url.to_owned());
             }
         }
@@ -423,7 +443,10 @@ async fn resolve_kg_cover_urls(
         "vip": 1,
     });
     if let Some(body) = fetch_json(
-        client.post(&endpoints.kg_privilege).header("User-Agent", KG_UA).json(&privilege_body),
+        client
+            .post(endpoints.kg_privilege.as_ref())
+            .header("User-Agent", KG_UA)
+            .json(&privilege_body),
     )
     .await
         && let Some(first) = body["data"].as_array().and_then(|arr| arr.first())
@@ -445,7 +468,7 @@ async fn resolve_kg_cover_urls(
     if urls.is_empty()
         && let Some(body) = fetch_json(
             client
-                .get(&endpoints.kg_song_info)
+                .get(endpoints.kg_song_info.as_ref())
                 .query(&[("cmd", "playInfo"), ("hash", hash)])
                 .header("User-Agent", DESKTOP_UA),
         )
@@ -467,12 +490,12 @@ async fn resolve_kg_cover_urls(
     if urls.is_empty()
         && let Some(body) = fetch_json(
             client
-                .get(&endpoints.kg_singer_pic)
+                .get(endpoints.kg_singer_pic.as_ref())
                 .query(&[("hash", hash), ("size", "400"), ("format", "json")])
                 .header("User-Agent", DESKTOP_UA),
         )
         .await
-        && let Some(url) = body["url"].as_str().and_then(as_http_url)
+        && let Some(url) = body["url"].as_str().and_then(http_url)
     {
         urls.push(url.to_owned());
     }
@@ -499,23 +522,16 @@ async fn resolve_tx_cover_urls(
     }
     if let Some(songmid) = id_string(&info["songmid"])
         && urls.is_empty()
-        && let Some(body) = fetch_json(
-            client
-                .post(&endpoints.tx_musicu)
-                .header("Referer", "https://y.qq.com")
-                .header("User-Agent", TX_UA)
-                .json(&json!({
-                    "comm": {"ct": "19", "cv": "1859", "uin": "0"},
-                    "req": {
-                        "module": "music.pf_song_detail_svr",
-                        "method": "get_song_detail_yqq",
-                        "param": {"song_mid": songmid, "song_type": 0},
-                    },
-                })),
+        && let Some(body) = tx_musicu_post(
+            client,
+            endpoints,
+            json!({
+                "module": "music.pf_song_detail_svr",
+                "method": "get_song_detail_yqq",
+                "param": {"song_mid": songmid, "song_type": 0},
+            }),
         )
         .await
-        && number(&body["code"]) == Some(0)
-        && number(&body["req"]["code"]) == Some(0)
     {
         let track_info = &body["req"]["data"]["track_info"];
         if let Some(mid) = track_info["album"]["mid"]
@@ -546,91 +562,44 @@ async fn resolve_wy_cover_urls(
     let Some(song_id) = number(&info["songmid"]) else {
         return Vec::new();
     };
-    let Ok(params) =
-        wy_eapi("/api/v3/song/detail", &json!({"c": format!("[{{\"id\":{song_id}}}]")}))
-    else {
-        return Vec::new();
-    };
-    let Some(body) = fetch_json(
-        client
-            .post(&endpoints.wy_detail)
-            .header("origin", "https://music.163.com")
-            .header("User-Agent", DESKTOP_UA)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(format!("params={params}")),
+    let Some(body) = wy_eapi_post(
+        client,
+        endpoints.wy_detail.as_ref(),
+        "/api/v3/song/detail",
+        &json!({"c": format!("[{{\"id\":{song_id}}}]")}),
     )
     .await
     else {
         return Vec::new();
     };
-    if number(&body["code"]) != Some(200) {
-        return Vec::new();
-    }
     body["songs"]
         .as_array()
         .and_then(|arr| arr.first())
         .and_then(|song| song["al"]["picUrl"].as_str())
-        .and_then(as_http_url)
+        .and_then(http_url)
         .map(|u| vec![u.to_owned()])
         .unwrap_or_default()
-}
-
-fn extract_mg_resource_covers(resource: &Value) -> Vec<String> {
-    let mut urls = Vec::new();
-    for list_key in ["albumImgs", "imgItems"] {
-        if let Some(items) = resource[list_key].as_array() {
-            for preferred in ["03", "02", "01"] {
-                if let Some(url) = items
-                    .iter()
-                    .find(|item| item["imgSizeType"].as_str() == Some(preferred))
-                    .and_then(|item| item["img"].as_str().or_else(|| item["imgUrl"].as_str()))
-                    .and_then(normalize_mg_img)
-                {
-                    urls.push(url);
-                }
-            }
-            for item in items.iter().rev() {
-                if let Some(url) = item["img"]
-                    .as_str()
-                    .or_else(|| item["imgUrl"].as_str())
-                    .and_then(normalize_mg_img)
-                    && !urls.contains(&url)
-                {
-                    urls.push(url);
-                }
-            }
-        }
-    }
-    urls
 }
 
 async fn resolve_mg_cover_urls(
     client: &Client,
     endpoints: &Endpoints,
     info: &Value,
+    shared: &OnceCell<Option<Value>>,
 ) -> Vec<String> {
     let mut urls = Vec::new();
     if let Some(resource_id) =
         id_string(&info["copyrightId"]).or_else(|| id_string(&info["songmid"]))
-        && let Some(body) = fetch_json(
-            client
-                .post(&endpoints.mg_resource)
-                .query(&[("resourceType", "2")])
-                .header("Referer", "https://app.c.nf.migu.cn/")
-                .header("User-Agent", MG_UA)
-                .header("channel", "0146921")
-                .form(&[("resourceId", resource_id.as_str())]),
-        )
-        .await
+        && let Some(body) = fetch_mg_resource(client, endpoints, &resource_id, shared).await
         && let Some(first) = body["resource"].as_array().and_then(|arr| arr.first())
     {
-        urls.extend(extract_mg_resource_covers(first));
+        urls.extend(mg_cover_urls(first, &["albumImgs", "imgItems"]));
     }
     if urls.is_empty()
         && let Some(song_id) = id_string(&info["songmid"])
         && let Some(body) = fetch_json(
             client
-                .get(&endpoints.mg_pic)
+                .get(endpoints.mg_pic.as_ref())
                 .query(&[("songId", song_id.as_str())])
                 .header("Referer", "https://music.migu.cn/")
                 .header("User-Agent", DESKTOP_UA),
@@ -655,13 +624,14 @@ async fn resolve_lyrics(
     endpoints: &Endpoints,
     source: &str,
     info: &Value,
+    shared: &OnceCell<Option<Value>>,
 ) -> Vec<LyricLine> {
     match source {
-        "kw" => get_kw_lyrics(client, endpoints, info).await,
+        "kw" => get_kw_lyrics(client, endpoints, info, shared).await,
         "kg" => get_kg_lyrics(client, endpoints, info).await,
         "tx" => get_tx_lyrics(client, endpoints, info).await,
         "wy" => get_wy_lyrics(client, endpoints, info).await,
-        "mg" => get_mg_lyrics(client, endpoints, info).await,
+        "mg" => get_mg_lyrics(client, endpoints, info, shared).await,
         _ => Vec::new(),
     }
 }
@@ -670,7 +640,7 @@ async fn resolve_lyrics(
 
 #[derive(Clone)]
 struct TimedLine {
-    time: String,
+    time_ms: u64,
     text: String,
 }
 
@@ -738,7 +708,7 @@ fn sort_kw_lines(
     arr: Vec<TimedLine>,
     allow_trailing_trans: bool,
 ) -> (Vec<TimedLine>, Vec<TimedLine>) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut lrc: Vec<TimedLine> = Vec::new();
     let mut lrc_t: Vec<TimedLine> = Vec::new();
     let mut is_lyricx = false;
@@ -747,23 +717,23 @@ fn sort_kw_lines(
         if !is_lyricx && starts_with_kw_word_tag(&item.text) {
             is_lyricx = true;
         }
-        if seen.contains(&item.time) {
+        if seen.contains(&item.time_ms) {
             if lrc.len() < 2 {
                 continue;
             }
             let mut trans = lrc.pop().unwrap();
-            trans.time = lrc.last().unwrap().time.clone();
+            trans.time_ms = lrc.last().unwrap().time_ms;
             lrc_t.push(trans);
             lrc.push(item.clone());
         } else {
-            seen.insert(item.time.clone());
+            seen.insert(item.time_ms);
             lrc.push(item.clone());
         }
     }
 
     if allow_trailing_trans && !lrc_t.is_empty() && lrc.len() > lrc_t.len() {
         let mut trans = lrc.pop().unwrap();
-        trans.time = lrc.last().unwrap().time.clone();
+        trans.time_ms = lrc.last().unwrap().time_ms;
         lrc_t.push(trans);
     }
 
@@ -778,21 +748,25 @@ fn sort_kw_lines(
     (lrc, lrc_t)
 }
 
-fn render_kw_lines(lines: &[TimedLine], strip_word_tags: bool) -> String {
+fn kw_lines_to_lyrics(lines: Vec<TimedLine>, strip_word_tags: bool) -> Vec<LyricLine> {
     lines
-        .iter()
+        .into_iter()
         .filter_map(|item| {
-            let cleaned = if strip_word_tags {
+            let text = if strip_word_tags {
                 strip_angle_word_tags(&item.text)
             } else {
-                item.text.clone()
+                item.text
             };
-            let cleaned = decode_html(cleaned.trim());
-            let cleaned = cleaned.trim();
-            (!cleaned.is_empty()).then(|| format!("[{}]{cleaned}", item.time))
+            let cleaned = decode_html(text.trim());
+            let trimmed = cleaned.trim();
+            (!trimmed.is_empty()).then(|| LyricLine {
+                time: item.time_ms as f32 / 1000.0,
+                duration: 100.0,
+                text: trimmed.into(),
+                words: Vec::new(),
+            })
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 fn split_bracket_timestamp(line: &str) -> Option<(&str, &str)> {
@@ -807,61 +781,69 @@ fn split_bracket_timestamp(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn parse_kw_mobi_text(text: &str) -> Vec<LyricLine> {
-    let mut items = Vec::new();
-    for raw_line in normalize_lrc(text).lines() {
-        let line = raw_line.trim();
-        if let Some((stamp, rest)) = split_bracket_timestamp(line) {
-            let mut time = stamp.to_owned();
-            if time.split_once('.').is_some_and(|(_, frac)| frac.len() == 2) {
-                time.push('0');
-            }
-            items.push(TimedLine {
-                time,
-                text: rest.trim().to_owned(),
-            });
-        }
-    }
+fn finish_kw_lines(
+    items: Vec<TimedLine>,
+    allow_trailing_trans: bool,
+    strip_word_tags: bool,
+) -> Vec<LyricLine> {
     if items.is_empty() {
         return Vec::new();
     }
-    let (lrc, lrc_t) = sort_kw_lines(items, false);
-    let primary = render_kw_lines(&lrc, true);
-    let translation = render_kw_lines(&lrc_t, true);
-    combine_lyrics(&primary, &translation)
+    let (lrc, lrc_t) = sort_kw_lines(items, allow_trailing_trans);
+    let primary = kw_lines_to_lyrics(lrc, strip_word_tags);
+    if primary.is_empty() {
+        return Vec::new();
+    }
+    let translation = kw_lines_to_lyrics(lrc_t, strip_word_tags);
+    merge_timed_and_translations(primary, translation)
+}
+
+fn parse_kw_mobi_text(text: &str) -> Vec<LyricLine> {
+    let items: Vec<TimedLine> = normalize_lrc(text)
+        .lines()
+        .filter_map(|raw_line| {
+            let (stamp, rest) = split_bracket_timestamp(raw_line.trim())?;
+            let time_ms = parse_time_ms(stamp)?;
+            Some(TimedLine {
+                time_ms,
+                text: rest.trim().to_owned(),
+            })
+        })
+        .collect();
+    finish_kw_lines(items, false, true)
 }
 
 fn parse_kw_h5_result(body: &Value) -> Vec<LyricLine> {
     let Some(list) = body["data"]["lrclist"].as_array() else {
         return Vec::new();
     };
-    let mut items = Vec::new();
-    for row in list {
-        let sec = row["time"].as_f64().or_else(|| row["time"].as_str()?.trim().parse::<f64>().ok());
-        let Some(label) = sec.and_then(format_seconds) else {
-            continue;
-        };
-        items.push(TimedLine {
-            time: label[1..label.len() - 1].to_owned(),
-            text: row["lineLyric"].as_str().unwrap_or_default().to_owned(),
-        });
-    }
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let (lrc, lrc_t) = sort_kw_lines(items, true);
-    let primary = render_kw_lines(&lrc, false);
-    let translation = render_kw_lines(&lrc_t, false);
-    combine_lyrics(&primary, &translation)
+    let items: Vec<TimedLine> = list
+        .iter()
+        .filter_map(|row| {
+            let sec = row["time"]
+                .as_f64()
+                .or_else(|| row["time"].as_str()?.trim().parse::<f64>().ok())?;
+            (sec.is_finite() && sec >= 0.0).then(|| TimedLine {
+                time_ms: (sec * 1000.0).round() as u64,
+                text: row["lineLyric"].as_str().unwrap_or_default().to_owned(),
+            })
+        })
+        .collect();
+    finish_kw_lines(items, true, false)
 }
 
-async fn get_kw_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> Vec<LyricLine> {
+async fn get_kw_lyrics(
+    client: &Client,
+    endpoints: &Endpoints,
+    info: &Value,
+    shared: &OnceCell<Option<Value>>,
+) -> Vec<LyricLine> {
     let Some(songmid) = id_string(&info["songmid"]) else {
         return Vec::new();
     };
     if let Some(raw) = fetch_bytes(
         client
-            .get(&endpoints.kw_mobi)
+            .get(endpoints.kw_mobi.as_ref())
             .query(&[
                 ("f", "web"),
                 ("type", "lyric"),
@@ -880,15 +862,8 @@ async fn get_kw_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
             return lines;
         }
     }
-    if let Some(body) = fetch_json(
-        client
-            .get(&endpoints.kw_h5)
-            .query(&[("musicId", songmid.as_str())])
-            .header("User-Agent", DESKTOP_UA),
-    )
-    .await
-    {
-        return parse_kw_h5_result(&body);
+    if let Some(body) = fetch_kw_h5(client, endpoints, &songmid, shared).await {
+        return parse_kw_h5_result(body);
     }
     Vec::new()
 }
@@ -1103,22 +1078,16 @@ async fn download_kg_lyric(
     access_key: &str,
     fmt: &str,
 ) -> Vec<LyricLine> {
-    let Some(body) = fetch_json(
-        client
-            .get(&endpoints.kg_lyric_download)
-            .query(&[
-                ("ver", "1"),
-                ("client", "pc"),
-                ("id", id),
-                ("accesskey", access_key),
-                ("fmt", fmt),
-                ("charset", "utf8"),
-            ])
-            .header("KG-RC", "1")
-            .header("KG-THash", "expand_search_manager.cpp:852736169:451")
-            .header("User-Agent", KG_UA),
-    )
-    .await
+    let Some(body) =
+        fetch_json(kg_lyric_req(client, endpoints.kg_lyric_download.as_ref()).query(&[
+            ("ver", "1"),
+            ("client", "pc"),
+            ("id", id),
+            ("accesskey", access_key),
+            ("fmt", fmt),
+            ("charset", "utf8"),
+        ]))
+        .await
     else {
         return Vec::new();
     };
@@ -1128,7 +1097,7 @@ async fn download_kg_lyric(
     match body["fmt"].as_str() {
         Some("krc") => decode_kg_krc_content(content),
         Some("lrc") => decode_base64_utf8(content)
-            .map(|decoded| parse_lyrics(&decode_html(&normalize_lrc(&decoded))))
+            .map(|decoded| parse_lyrics(&decode_html(&decoded)))
             .unwrap_or_default(),
         _ => Vec::new(),
     }
@@ -1141,23 +1110,17 @@ async fn get_kg_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
         return Vec::new();
     }
     let timelength = duration_ms_from_info(info).to_string();
-    let Some(search) = fetch_json(
-        client
-            .get(&endpoints.kg_lyric_search)
-            .query(&[
-                ("ver", "1"),
-                ("man", "yes"),
-                ("client", "pc"),
-                ("keyword", name),
-                ("hash", hash),
-                ("timelength", timelength.as_str()),
-                ("lrctxt", "1"),
-            ])
-            .header("KG-RC", "1")
-            .header("KG-THash", "expand_search_manager.cpp:852736169:451")
-            .header("User-Agent", KG_UA),
-    )
-    .await
+    let Some(search) =
+        fetch_json(kg_lyric_req(client, endpoints.kg_lyric_search.as_ref()).query(&[
+            ("ver", "1"),
+            ("man", "yes"),
+            ("client", "pc"),
+            ("keyword", name),
+            ("hash", hash),
+            ("timelength", timelength.as_str()),
+            ("lrctxt", "1"),
+        ]))
+        .await
     else {
         return Vec::new();
     };
@@ -1205,7 +1168,7 @@ fn parse_tx_pair(lyric_b64: Option<&str>, trans_b64: Option<&str>) -> Vec<LyricL
     let Some(lyric) = lyric_b64.and_then(decode_base64_utf8) else {
         return Vec::new();
     };
-    let primary = decode_html(&normalize_lrc(&lyric));
+    let primary = decode_html(&lyric);
     let trans = trans_b64
         .and_then(decode_base64_utf8)
         .map(|s| clean_tx_translation(&decode_html(&s)))
@@ -1215,38 +1178,31 @@ fn parse_tx_pair(lyric_b64: Option<&str>, trans_b64: Option<&str>) -> Vec<LyricL
 
 async fn get_tx_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> Vec<LyricLine> {
     if let Some(song_id) = number(&info["songId"]).filter(|&id| id > 0)
-        && let Some(body) = fetch_json(
-            client
-                .post(&endpoints.tx_musicu)
-                .header("Referer", "https://y.qq.com")
-                .header("User-Agent", TX_UA)
-                .json(&json!({
-                    "comm": {"ct": "19", "cv": "1859", "uin": "0"},
-                    "req": {
-                        "method": "GetPlayLyricInfo",
-                        "module": "music.musichallSong.PlayLyricInfo",
-                        "param": {
-                            "format": "json",
-                            "crypt": 0,
-                            "ct": 19,
-                            "cv": 1873,
-                            "interval": 0,
-                            "lrc_t": 0,
-                            "qrc": 0,
-                            "qrc_t": 0,
-                            "roma": 0,
-                            "roma_t": 0,
-                            "songID": song_id,
-                            "trans": 1,
-                            "trans_t": 0,
-                            "type": -1,
-                        },
-                    },
-                })),
+        && let Some(body) = tx_musicu_post(
+            client,
+            endpoints,
+            json!({
+                "method": "GetPlayLyricInfo",
+                "module": "music.musichallSong.PlayLyricInfo",
+                "param": {
+                    "format": "json",
+                    "crypt": 0,
+                    "ct": 19,
+                    "cv": 1873,
+                    "interval": 0,
+                    "lrc_t": 0,
+                    "qrc": 0,
+                    "qrc_t": 0,
+                    "roma": 0,
+                    "roma_t": 0,
+                    "songID": song_id,
+                    "trans": 1,
+                    "trans_t": 0,
+                    "type": -1,
+                },
+            }),
         )
         .await
-        && number(&body["code"]) == Some(0)
-        && number(&body["req"]["code"]) == Some(0)
     {
         let data = &body["req"]["data"];
         let lines = parse_tx_pair(data["lyric"].as_str(), data["trans"].as_str());
@@ -1260,7 +1216,7 @@ async fn get_tx_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
     };
     if let Some(body) = fetch_json(
         client
-            .get(&endpoints.tx_fcg_lyric)
+            .get(endpoints.tx_fcg_lyric.as_ref())
             .query(&[
                 ("songmid", songmid.as_str()),
                 ("g_tk", "5381"),
@@ -1284,216 +1240,142 @@ async fn get_tx_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
 
 // --- NetEase Cloud Music (wy) ---
 
-fn parse_colon_stamp(bytes: &[u8]) -> Option<(usize, usize)> {
-    // Match `[\d+:\d+:\d+]`, returning `(second_colon_offset, total_len)`.
-    if *bytes.first()? != b'[' {
+fn parse_wy_json_line(line: &str) -> Option<LyricLine> {
+    if !line.starts_with("{\"") {
         return None;
     }
-    let take_digits = |start: usize| -> Option<usize> {
-        let count = bytes.get(start..)?.iter().take_while(|b| b.is_ascii_digit()).count();
-        (count > 0).then_some(start + count)
-    };
-    let mut p = take_digits(1)?;
-    if bytes.get(p) != Some(&b':') {
-        return None;
-    }
-    p = take_digits(p + 1)?;
-    if bytes.get(p) != Some(&b':') {
-        return None;
-    }
-    let second_colon = p;
-    p = take_digits(p + 1)?;
-    (bytes.get(p) == Some(&b']')).then_some((second_colon, p + 1))
+    let info: Value = serde_json::from_str(line).ok()?;
+    let ms = info["t"].as_u64()?;
+    let text: String = info["c"].as_array()?.iter().filter_map(|p| p["tx"].as_str()).collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| LyricLine {
+        time: ms as f32 / 1000.0,
+        duration: 100.0,
+        text: text.into(),
+        words: Vec::new(),
+    })
 }
 
-fn fix_colon_time_labels(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some((colon, len)) = parse_colon_stamp(&bytes[i..]) {
-            out.push_str(&text[i..i + colon]);
-            out.push('.');
-            out.push_str(&text[i + colon + 1..i + len]);
-            i += len;
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn has_frac_digits(text: &str, digits: usize) -> bool {
-    let mut rest = text;
-    while let Some(pos) = rest.find('[') {
-        rest = &rest[pos + 1..];
-        if let Some((stamp, tail)) = rest.split_once(']') {
-            if let Some((_, sec_part)) = stamp.split_once(':')
-                && let Some((_, frac)) = sec_part.split_once('.')
-                && frac.len() == digits
-                && frac.bytes().all(|b| b.is_ascii_digit())
-            {
-                return true;
-            }
-            rest = tail;
-        } else {
-            break;
-        }
-    }
-    false
-}
-
-fn parse_wy_header_info(raw: &str) -> Vec<String> {
+fn parse_wy_lrc(raw: &str) -> Vec<LyricLine> {
     let normalized = normalize_lrc(raw);
     if normalized.is_empty() {
         return Vec::new();
     }
-    let pad3 = has_frac_digits(&normalized, 3) || !has_frac_digits(&normalized, 2);
-    normalized
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("{\"") {
-                return (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
-            let info: Value = serde_json::from_str(trimmed).ok()?;
-            let ms = info["t"].as_u64()?;
-            let parts = info["c"].as_array()?;
-            let text: String = parts.iter().filter_map(|p| p["tx"].as_str()).collect();
-            let text = text.trim();
-            (!text.is_empty()).then(|| format!("{}{text}", format_ms(ms, pad3)))
-        })
-        .collect()
+    let credits: Vec<LyricLine> =
+        normalized.lines().filter_map(|line| parse_wy_json_line(line.trim())).collect();
+    let lrc = parse_lyrics(&normalized);
+    if credits.is_empty() {
+        lrc
+    } else {
+        merge_timed_and_translations(credits, lrc)
+    }
 }
 
-fn parse_yrc_lines(lines: &[String]) -> Vec<(u64, LyricLine)> {
-    lines
-        .iter()
-        .filter_map(|raw_line| {
-            let line = raw_line.trim();
-            let (head, body) = line.strip_prefix('[').and_then(|s| s.split_once(']'))?;
-            let (start_str, dur_str) = head.split_once(',')?;
-            let (Ok(start_ms), Ok(dur_ms)) = (start_str.parse::<u64>(), dur_str.parse::<u64>())
-            else {
-                return None;
-            };
-            let (text, words) = parse_timed_words(body, ('(', ')'), 0, str::to_owned);
-            if text.is_empty() {
-                return None;
-            }
-            Some((
-                start_ms,
-                LyricLine {
-                    time: start_ms as f32 / 1000.0,
-                    duration: if dur_ms > 0 {
-                        dur_ms as f32 / 1000.0
-                    } else {
-                        100.0
-                    },
-                    text,
-                    words,
-                },
-            ))
-        })
-        .collect()
+fn parse_yrc_line(line: &str) -> Option<(u64, LyricLine)> {
+    let (head, body) = line.strip_prefix('[').and_then(|s| s.split_once(']'))?;
+    let (start_str, dur_str) = head.split_once(',')?;
+    let (Ok(start_ms), Ok(dur_ms)) = (start_str.parse::<u64>(), dur_str.parse::<u64>()) else {
+        return None;
+    };
+    let (text, words) = parse_timed_words(body, ('(', ')'), 0, str::to_owned);
+    if text.is_empty() {
+        return None;
+    }
+    Some((
+        start_ms,
+        LyricLine {
+            time: start_ms as f32 / 1000.0,
+            duration: if dur_ms > 0 {
+                dur_ms as f32 / 1000.0
+            } else {
+                100.0
+            },
+            text,
+            words,
+        },
+    ))
 }
 
-fn align_translation_to_yrc(primary_ms: &[u64], trans_lrc: &str) -> Vec<LyricLine> {
-    let mut primary_queue: std::collections::VecDeque<u64> = primary_ms.iter().copied().collect();
+fn align_translation_to_yrc(primary_ms: &[u64], trans_lines: &[LyricLine]) -> Vec<LyricLine> {
+    let mut remaining = primary_ms.to_vec();
     let mut aligned = Vec::new();
-    let mut skipped = Vec::new();
-
-    for line in trans_lrc.lines() {
-        let Some((trans_stamp, words)) = split_bracket_timestamp(line.trim()) else {
-            continue;
-        };
-        let words = words.trim();
-        if words.is_empty() {
-            continue;
-        }
-        let Some(t1) = parse_time_ms(trans_stamp) else {
-            continue;
-        };
-        while let Some(t2) = primary_queue.pop_front() {
-            if t1.abs_diff(t2) < 100 {
-                aligned.push(LyricLine {
-                    time: t2 as f32 / 1000.0,
-                    duration: 100.0,
-                    text: slint::SharedString::from(words),
-                    words: Vec::new(),
-                });
-                break;
-            }
-            skipped.push(t2);
-        }
-        while let Some(item) = skipped.pop() {
-            primary_queue.push_front(item);
+    for line in trans_lines {
+        let t1 = (line.time * 1000.0).round() as u64;
+        if let Some(pos) = remaining.iter().position(|&t2| t1.abs_diff(t2) < 100) {
+            let t2 = remaining.remove(pos);
+            aligned.push(LyricLine {
+                time: t2 as f32 / 1000.0,
+                duration: 100.0,
+                text: line.text.clone(),
+                words: Vec::new(),
+            });
         }
     }
     aligned
 }
 
 fn parse_wy_lyric_response(body: &Value) -> Vec<LyricLine> {
-    let raw_lrc = body["lrc"]["lyric"].as_str().map(fix_colon_time_labels).unwrap_or_default();
-    let raw_tlrc = body["tlyric"]["lyric"].as_str().map(fix_colon_time_labels).unwrap_or_default();
+    let raw_lrc = body["lrc"]["lyric"].as_str().unwrap_or_default();
+    let raw_tlrc = body["tlyric"]["lyric"].as_str().unwrap_or_default();
     let raw_yrc = body["yrc"]["lyric"].as_str().unwrap_or_default();
     let raw_ytlrc = body["ytlrc"]["lyric"].as_str().unwrap_or_default();
 
     if !raw_yrc.is_empty() {
-        let lines = parse_wy_header_info(raw_yrc);
-        if !lines.is_empty() {
-            let yrc_parsed = parse_yrc_lines(&lines);
-            if !yrc_parsed.is_empty() {
-                let headers = lines
-                    .iter()
-                    .filter(|line| split_bracket_timestamp(line.trim()).is_some())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let mut primary = parse_lyrics(&headers);
-                let primary_ms: Vec<u64> = yrc_parsed.iter().map(|(ms, _)| *ms).collect();
-                primary.extend(yrc_parsed.into_iter().map(|(_, line)| line));
-
-                let trans_source = if !raw_ytlrc.is_empty() {
-                    raw_ytlrc
-                } else {
-                    raw_tlrc.as_str()
-                };
-                let trans_lines = if !trans_source.is_empty() {
-                    let trans_lrc = parse_wy_header_info(trans_source).join("\n");
-                    let aligned = align_translation_to_yrc(&primary_ms, &trans_lrc);
-                    if aligned.is_empty() {
-                        parse_lyrics(&trans_lrc)
-                    } else {
-                        aligned
-                    }
-                } else {
-                    Vec::new()
-                };
-                return merge_timed_and_translations(primary, trans_lines);
+        let normalized = normalize_lrc(raw_yrc);
+        let mut primary = Vec::new();
+        let mut yrc_parsed = Vec::new();
+        for line in normalized.lines() {
+            let trimmed = line.trim();
+            if let Some(credit) = parse_wy_json_line(trimmed) {
+                primary.push(credit);
+            } else if let Some(yrc_line) = parse_yrc_line(trimmed) {
+                yrc_parsed.push(yrc_line);
             }
+        }
+        if !yrc_parsed.is_empty() {
+            primary.extend(parse_lyrics(&normalized));
+            let primary_ms: Vec<u64> = yrc_parsed.iter().map(|(ms, _)| *ms).collect();
+            primary.extend(yrc_parsed.into_iter().map(|(_, line)| line));
+
+            let trans_source = if !raw_ytlrc.is_empty() {
+                raw_ytlrc
+            } else {
+                raw_tlrc
+            };
+            let trans_lines = if !trans_source.is_empty() {
+                let parsed = parse_wy_lrc(trans_source);
+                let aligned = align_translation_to_yrc(&primary_ms, &parsed);
+                if aligned.is_empty() {
+                    parsed
+                } else {
+                    aligned
+                }
+            } else {
+                Vec::new()
+            };
+            return merge_timed_and_translations(primary, trans_lines);
         }
     }
 
-    if raw_lrc.is_empty() {
+    let primary = parse_wy_lrc(raw_lrc);
+    if primary.is_empty() {
         return Vec::new();
     }
-    let primary = parse_wy_header_info(&raw_lrc).join("\n");
-    let trans = if raw_tlrc.is_empty() {
-        String::new()
+    let trans = parse_wy_lrc(raw_tlrc);
+    if trans.is_empty() {
+        primary
     } else {
-        parse_wy_header_info(&raw_tlrc).join("\n")
-    };
-    combine_lyrics(&primary, &trans)
+        merge_timed_and_translations(primary, trans)
+    }
 }
 
 async fn get_wy_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> Vec<LyricLine> {
     if id_string(&info["songmid"]).is_none() {
         return Vec::new();
     }
-    let Ok(params) = wy_eapi(
+    let Some(body) = wy_eapi_post(
+        client,
+        endpoints.wy_lyric.as_ref(),
         "/api/song/lyric/v1",
         &json!({
             "id": info["songmid"],
@@ -1506,79 +1388,49 @@ async fn get_wy_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
             "ytv": 0,
             "yrv": 0,
         }),
-    ) else {
-        return Vec::new();
-    };
-    let Some(body) = fetch_json(
-        client
-            .post(&endpoints.wy_lyric)
-            .header("origin", "https://music.163.com")
-            .header("User-Agent", DESKTOP_UA)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(format!("params={params}")),
     )
     .await
     else {
         return Vec::new();
     };
-    if number(&body["code"]) != Some(200) {
-        return Vec::new();
-    }
     parse_wy_lyric_response(&body)
 }
 
 // --- Migu (mg) ---
 
-async fn get_mg_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> Vec<LyricLine> {
-    let mut lrc_url = info["lrcUrl"].as_str().and_then(as_http_url).map(str::to_owned);
-    let mut trc_url = info["trcUrl"].as_str().and_then(as_http_url).map(str::to_owned);
+async fn get_mg_lyrics(
+    client: &Client,
+    endpoints: &Endpoints,
+    info: &Value,
+    shared: &OnceCell<Option<Value>>,
+) -> Vec<LyricLine> {
+    let mut lrc_url = info["lrcUrl"].as_str().and_then(http_url).map(str::to_owned);
+    let mut trc_url = info["trcUrl"].as_str().and_then(http_url).map(str::to_owned);
 
     if lrc_url.is_none()
         && let Some(resource_id) =
             id_string(&info["copyrightId"]).or_else(|| id_string(&info["songmid"]))
-        && let Some(body) = fetch_json(
-            client
-                .post(&endpoints.mg_resource)
-                .query(&[("resourceType", "2")])
-                .header("Referer", "https://app.c.nf.migu.cn/")
-                .header("User-Agent", MG_UA)
-                .header("channel", "0146921")
-                .form(&[("resourceId", resource_id.as_str())]),
-        )
-        .await
+        && let Some(body) = fetch_mg_resource(client, endpoints, &resource_id, shared).await
         && let Some(first) = body["resource"].as_array().and_then(|arr| arr.first())
     {
-        lrc_url = first["lrcUrl"].as_str().and_then(as_http_url).map(str::to_owned);
+        lrc_url = first["lrcUrl"].as_str().and_then(http_url).map(str::to_owned);
         if trc_url.is_none() {
-            trc_url = first["trcUrl"].as_str().and_then(as_http_url).map(str::to_owned);
+            trc_url = first["trcUrl"].as_str().and_then(http_url).map(str::to_owned);
         }
     }
 
     if let Some(lrc_url) = lrc_url {
-        let lrc_req = client
-            .get(&lrc_url)
-            .header("Referer", "https://app.c.nf.migu.cn/")
-            .header("User-Agent", MG_UA)
-            .header("channel", "0146921");
+        let lrc_req = mg_app_headers(client.get(&lrc_url));
         let trc_fut = async {
-            if let Some(url) = trc_url.as_deref() {
-                fetch_text(
-                    client
-                        .get(url)
-                        .header("Referer", "https://app.c.nf.migu.cn/")
-                        .header("User-Agent", MG_UA)
-                        .header("channel", "0146921"),
-                )
-                .await
-            } else {
-                None
+            match trc_url.as_deref() {
+                Some(url) => fetch_text(mg_app_headers(client.get(url))).await,
+                None => None,
             }
         };
         let (raw_lrc, raw_trc) = tokio::join!(fetch_text(lrc_req), trc_fut);
         if let Some(raw_lrc) = raw_lrc {
-            let primary = decode_html(&normalize_lrc(&raw_lrc));
-            let translation =
-                raw_trc.as_deref().map(|s| decode_html(&normalize_lrc(s))).unwrap_or_default();
+            let primary = decode_html(&raw_lrc);
+            let translation = raw_trc.as_deref().map(decode_html).unwrap_or_default();
             let lines = combine_lyrics(&primary, &translation);
             if !lines.is_empty() {
                 return lines;
@@ -1589,7 +1441,7 @@ async fn get_mg_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
     if let Some(copyright_id) = id_string(&info["copyrightId"])
         && let Some(body) = fetch_json(
             client
-                .get(&endpoints.mg_lyric)
+                .get(endpoints.mg_lyric.as_ref())
                 .query(&[("copyrightId", copyright_id.as_str())])
                 .header("Referer", "https://music.migu.cn/")
                 .header("User-Agent", DESKTOP_UA),
@@ -1598,7 +1450,7 @@ async fn get_mg_lyrics(client: &Client, endpoints: &Endpoints, info: &Value) -> 
         && body["returnCode"].as_str() == Some("000000")
         && let Some(lyric) = body["lyric"].as_str()
     {
-        return parse_lyrics(&decode_html(&normalize_lrc(lyric)));
+        return parse_lyrics(&decode_html(lyric));
     }
     Vec::new()
 }
@@ -1678,12 +1530,7 @@ mod tests {
             }
         });
         let details = runtime()
-            .block_on(fetch_details_with(
-                &client(),
-                &endpoints_for(&origin),
-                track,
-                Default::default(),
-            ))
+            .block_on(fetch_details_parts(&client(), &endpoints_for(&origin), track, true, true))
             .unwrap();
         server.join().unwrap();
         details
@@ -1691,22 +1538,22 @@ mod tests {
 
     fn endpoints_for(origin: &str) -> Endpoints {
         Endpoints {
-            kw_pic: format!("{origin}/kw/pic"),
-            kw_mobi: format!("{origin}/kw/mobi"),
-            kw_h5: format!("{origin}/kw/h5"),
-            kg_privilege: format!("{origin}/kg/privilege"),
-            kg_song_info: format!("{origin}/kg/songinfo"),
-            kg_singer_pic: format!("{origin}/kg/singerpic"),
-            kg_lyric_search: format!("{origin}/kg/lrc_search"),
-            kg_lyric_download: format!("{origin}/kg/lrc_download"),
-            tx_musicu: format!("{origin}/tx/musicu"),
-            tx_fcg_lyric: format!("{origin}/tx/fcg"),
-            tx_pic_base: format!("{origin}/tx/pic"),
-            wy_lyric: format!("{origin}/wy/lyric"),
-            wy_detail: format!("{origin}/wy/detail"),
-            mg_resource: format!("{origin}/mg/resource"),
-            mg_pic: format!("{origin}/mg/pic"),
-            mg_lyric: format!("{origin}/mg/lyric"),
+            kw_pic: Cow::Owned(format!("{origin}/kw/pic")),
+            kw_mobi: Cow::Owned(format!("{origin}/kw/mobi")),
+            kw_h5: Cow::Owned(format!("{origin}/kw/h5")),
+            kg_privilege: Cow::Owned(format!("{origin}/kg/privilege")),
+            kg_song_info: Cow::Owned(format!("{origin}/kg/songinfo")),
+            kg_singer_pic: Cow::Owned(format!("{origin}/kg/singerpic")),
+            kg_lyric_search: Cow::Owned(format!("{origin}/kg/lrc_search")),
+            kg_lyric_download: Cow::Owned(format!("{origin}/kg/lrc_download")),
+            tx_musicu: Cow::Owned(format!("{origin}/tx/musicu")),
+            tx_fcg_lyric: Cow::Owned(format!("{origin}/tx/fcg")),
+            tx_pic_base: Cow::Owned(format!("{origin}/tx/pic")),
+            wy_lyric: Cow::Owned(format!("{origin}/wy/lyric")),
+            wy_detail: Cow::Owned(format!("{origin}/wy/detail")),
+            mg_resource: Cow::Owned(format!("{origin}/mg/resource")),
+            mg_pic: Cow::Owned(format!("{origin}/mg/pic")),
+            mg_lyric: Cow::Owned(format!("{origin}/mg/lyric")),
         }
     }
 
@@ -1776,8 +1623,8 @@ mod tests {
             ]
         );
 
-        // Fallback to H5 when mobi.s fails and pic returns NO_PIC.
-        let fallback = fetch_from(&track, 5, |origin| {
+        // Fallback to H5 when mobi.s fails and pic returns NO_PIC (coalesced to a single H5 call).
+        let fallback = fetch_from(&track, 4, |origin| {
             let cover_url = format!("{origin}/h5cover.png");
             move |path| {
                 if path.starts_with("/kw/pic") {
@@ -1966,13 +1813,14 @@ mod tests {
         assert!((wy_details.lyrics[1].words[1].time - 2.04).abs() < 1e-4);
         assert!((wy_details.lyrics[1].words[1].duration - 0.84).abs() < 1e-4);
 
-        // 3. Migu (mg): resourceinfo fallback resolves both albumImgs cover and lrcUrl/trcUrl.
+        // 3. Migu (mg): resourceinfo fallback resolves both albumImgs cover and lrcUrl/trcUrl
+        // via a single shared request.
         let mg_track = OnlineTrack::from_info(json!({
             "source": "mg", "name": "晴天", "singer": "周杰伦", "songmid": "MG2",
             "copyrightId": "CP2", "types": [{"type": "128k"}],
         }))
         .unwrap();
-        let mg_details = fetch_from(&mg_track, 5, |origin| {
+        let mg_details = fetch_from(&mg_track, 4, |origin| {
             let resource = json!({
                 "code": "000000",
                 "resource": [{
@@ -2015,7 +1863,7 @@ mod tests {
         assert!((inline.lyrics[1].time - 12.345).abs() < 1e-3);
         assert_eq!(inline.lyrics[1].text, "Three-digit ms");
         assert!((inline.lyrics[2].time - 6002.05).abs() < 1e-2);
-        assert!(as_http_url("file:///etc/passwd").is_none());
+        assert!(http_url("file:///etc/passwd").is_none());
 
         // Header-only yrc must fall back to full lrc instead of returning credit lines alone.
         let wy_fallback = parse_wy_lyric_response(&json!({

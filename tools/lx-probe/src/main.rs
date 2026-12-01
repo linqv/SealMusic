@@ -17,7 +17,11 @@ async fn main() -> Result<()> {
     let script = read_input(script)?;
     let actions: Vec<Value> = serde_json::from_str(&read_input(actions)?)?;
 
-    let mut session = Session::initialize_direct(script, "--worker").await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut session = Session::initialize(script, "--worker", client, Box::new(|_| {})).await?;
     println!("{}", json!({"id":0,"sources":session.sources}));
     for (index, action) in actions.iter().enumerate() {
         let result = session.action(action).await?;

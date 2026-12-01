@@ -82,9 +82,30 @@ pub struct Request {
 #[derive(Clone)]
 pub struct Controls(Arc<mpsc::Sender<Request>>);
 
+#[derive(Clone, Default)]
+pub(super) struct WeakControls(Weak<mpsc::Sender<Request>>);
+
+impl WeakControls {
+    pub(super) fn send(&self, command: PlayerCommand) -> bool {
+        let Some(tx) = self.0.upgrade() else {
+            return false;
+        };
+        tx.send(Request {
+            command,
+            #[cfg(target_os = "linux")]
+            reply: None,
+        })
+        .is_ok()
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 pub struct Inbox {
     pub rx: mpsc::Receiver<Request>,
-    pub sender: Weak<mpsc::Sender<Request>>,
+    pub(super) sender: WeakControls,
 }
 
 impl Controls {
@@ -93,7 +114,7 @@ impl Controls {
         let tx = Arc::new(tx);
         let inbox = Inbox {
             rx,
-            sender: Arc::downgrade(&tx),
+            sender: WeakControls(Arc::downgrade(&tx)),
         };
         (Self(tx), inbox)
     }

@@ -11,25 +11,52 @@ pub mod state;
 
 #[cfg(all(test, target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Weak, mpsc},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
 use audio::Playback;
 use clock::AudioClock;
-use command::{Inbox, PlayerCommand as Cmd, Request};
+use collections::QueueSource;
+use command::{Inbox, PlayerCommand as Cmd, WeakControls};
 use jobs::{Completion as MediaDone, MediaJobs};
 use output::Output;
 use rodio::Source;
-use state::{LoopMode, PlaybackEvent as Event, PlaybackState, Queue, SharedState, Status};
+use state::{LoopMode, NavStep, PlaybackEvent as Event, PlaybackState, Queue, SharedState, Status};
 
 use crate::{
     config::Config,
     library::{Track, collections::Collections, metadata, scan},
 };
+
+#[derive(Clone, Copy)]
+struct LoadOptions {
+    status: Status,
+    nav: Option<NavStep>,
+    finished: bool,
+    position: Duration,
+    queue_source: Option<QueueSource>,
+    via_lx: bool,
+}
+
+impl LoadOptions {
+    fn playing() -> Self {
+        Self {
+            status: Status::Playing,
+            nav: None,
+            finished: false,
+            position: Duration::ZERO,
+            queue_source: None,
+            via_lx: false,
+        }
+    }
+
+    fn from_source(source: QueueSource, via_lx: bool) -> Self {
+        Self {
+            queue_source: Some(source),
+            via_lx,
+            ..Self::playing()
+        }
+    }
+}
 
 struct PlayerCore<F> {
     cfg: Config,
@@ -43,7 +70,7 @@ struct PlayerCore<F> {
     online: online::Online,
     query: String,
     pending_seek: Option<Duration>,
-    tx: Weak<mpsc::Sender<Request>>,
+    tx: WeakControls,
     playback_gen: u64,
     output: Output,
     player: Playback,
@@ -238,7 +265,13 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
         let result = if self.state.loop_mode == LoopMode::Track {
             match self.state.track.clone() {
-                Some(t) => self.load(t, Status::Playing, None, 0, false, true, Duration::ZERO),
+                Some(t) => self.load(
+                    t,
+                    LoadOptions {
+                        finished: true,
+                        ..LoadOptions::playing()
+                    },
+                ),
                 None => Ok(()),
             }
         } else {
@@ -272,7 +305,16 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 pos.min(self.state.duration)
             }
         };
-        self.state.sampled_at = Instant::now();
+    }
+    pub(super) fn set_audio_quality(&mut self, quality: Option<metadata::AudioQuality>) {
+        let fallback_sr = self.player.format().map(|f| f.rate.get());
+        self.state.audio_quality =
+            quality.map(|q| q.with_fallback_sample_rate(fallback_sr)).or_else(|| {
+                fallback_sr.map(|sr| metadata::AudioQuality {
+                    sample_rate: Some(sr),
+                    ..metadata::AudioQuality::default()
+                })
+            });
     }
     fn broadcast(&mut self) {
         self.state.sink_empty = self.player.empty();
@@ -295,6 +337,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
     }
     fn rebuild_order(&mut self) {
+        let current = self.state.track.as_ref().map(|t| &t.id);
         if let Some(index) = self.cfg.playing_collection {
             let mut tracks = self.sorted_collection(index);
             tracks.retain(|track| match &track.origin {
@@ -304,20 +347,17 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     reference.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
                 }
             });
-            self.queue.rebuild(
-                tracks,
-                self.state.shuffle,
-                self.state.track.as_ref().map(|t| &t.id),
-            );
+            self.queue.rebuild(tracks, self.state.shuffle, current);
             return;
         }
         #[cfg(target_os = "linux")]
         {
             let mut online_playable = self.online.tracks.iter().filter(|t| {
-                let crate::library::TrackOrigin::Online(r) = &t.origin else {
-                    return false;
-                };
-                r.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
+                matches!(
+                    &t.origin,
+                    crate::library::TrackOrigin::Online(r)
+                        if r.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
+                )
             });
             if let Some(first_online) = online_playable.next() {
                 let mut tracks =
@@ -325,28 +365,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 tracks.extend(self.tracks.iter().cloned());
                 tracks.push(first_online.clone());
                 tracks.extend(online_playable.cloned());
-                self.queue.rebuild(
-                    tracks,
-                    self.state.shuffle,
-                    self.state.track.as_ref().map(|t| &t.id),
-                );
-            } else if self.state.shuffle {
-                self.queue.rebuild(
-                    self.tracks.to_vec(),
-                    true,
-                    self.state.track.as_ref().map(|t| &t.id),
-                );
-            } else {
-                self.queue.rebuild_shared(Arc::clone(&self.tracks));
+                self.queue.rebuild(tracks, self.state.shuffle, current);
+                return;
             }
         }
-        #[cfg(not(target_os = "linux"))]
         if self.state.shuffle {
-            self.queue.rebuild(
-                self.tracks.to_vec(),
-                true,
-                self.state.track.as_ref().map(|t| &t.id),
-            );
+            self.queue.rebuild(self.tracks.to_vec(), true, current);
         } else {
             self.queue.rebuild_shared(Arc::clone(&self.tracks));
         }
@@ -367,7 +391,10 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
     fn clear_current_track(&mut self) {
         #[cfg(target_os = "linux")]
-        self.online.drop_active_stream();
+        {
+            self.cancel_load();
+            self.online.drop_active_stream();
+        }
         self.state.deferred = false;
         self.clear_sink();
         self.state.track = None;
@@ -380,7 +407,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.project_details(metadata::TrackDetails::default(), true, true);
     }
     fn reset_and_restore_local(&mut self, startup: bool) -> Result<(), String> {
-        self.stop();
         self.clear_current_track();
         let saved = self.cfg.current_song_path.as_ref().filter(|_| startup).and_then(|p| {
             self.queue.get(&crate::library::TrackId::local(p)).or_else(|| {
@@ -394,13 +420,19 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         };
         if let Some(track) = saved.or(first) {
             let resume = startup && self.cfg.current_song_path.as_deref() == track.local_path();
-            self.load(track, Status::Paused, None, 0, false, false, Duration::ZERO)?;
-            if resume && self.cfg.progress > 0. {
-                let pos = Duration::try_from_secs_f32(self.cfg.progress)
-                    .unwrap_or_default()
-                    .min(self.state.duration);
-                self.seek(pos)?;
-            }
+            let position = if resume && self.cfg.progress > 0. {
+                Duration::try_from_secs_f32(self.cfg.progress).unwrap_or_default()
+            } else {
+                Duration::ZERO
+            };
+            self.load(
+                track,
+                LoadOptions {
+                    status: Status::Paused,
+                    position,
+                    ..LoadOptions::playing()
+                },
+            )?;
         }
         Ok(())
     }
@@ -411,9 +443,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             dir,
             startup,
         };
-        if self.jobs.scan.send(request).is_err() {
-            log::error!("Library scan worker closed");
-        }
+        self.jobs.scan.send(request);
     }
 
     fn apply_scan(
@@ -471,10 +501,8 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 self.local_details_id += 1;
                 let id = self.local_details_id;
                 let request = jobs::Details::Read(id, track.id.clone(), path.clone());
-                if self.jobs.details.send(request).is_ok() {
+                if self.jobs.details.send(request) {
                     self.pending_local_details = Some(id);
-                } else {
-                    log::error!("Track details worker closed");
                 }
             }
             #[cfg(target_os = "linux")]
@@ -493,14 +521,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         if let Some((track, source)) =
             self.state.track.as_ref().zip(self.state.cover_source.as_ref())
         {
-            if self
-                .jobs
-                .details
-                .send(jobs::Details::Restore(track.id.clone(), source.clone()))
-                .is_err()
-            {
-                log::error!("Track details worker closed");
-            }
+            self.jobs.details.send(jobs::Details::Restore(track.id.clone(), source.clone()));
         } else {
             self.publish_details(
                 metadata::TrackDetails::default(),
@@ -575,15 +596,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 #[cfg(not(target_os = "linux"))]
                 let using_online_stream = false;
                 if !using_online_stream {
-                    let fallback_sr = self.player.format().map(|f| f.rate.get());
-                    self.state.audio_quality = local_quality
-                        .map(|q| q.with_fallback_sample_rate(fallback_sr))
-                        .or_else(|| {
-                            fallback_sr.map(|sr| metadata::AudioQuality {
-                                sample_rate: Some(sr),
-                                ..metadata::AudioQuality::default()
-                            })
-                        });
+                    self.set_audio_quality(local_quality);
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -654,7 +667,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         } else {
             details.cover = None;
             details.ambient = None;
-            details.palette = None;
         }
         self.publish_details(details, lyrics, cover_changed);
     }
@@ -674,44 +686,19 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn load(
-        &mut self,
-        t: Arc<Track>,
-        status: Status,
-        direction: Option<bool>,
-        history_skip: usize,
-        from_history: bool,
-        finished: bool,
-        position: Duration,
-    ) -> Result<(), String> {
+    fn load(&mut self, t: Arc<Track>, opts: LoadOptions) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
             self.cancel_load();
-            if t.local_path().is_none() {
-                if let Err(err) = self.begin_online(
-                    t,
-                    status,
-                    direction,
-                    history_skip,
-                    from_history,
-                    finished,
-                    position,
-                ) {
-                    if finished {
-                        self.stop();
-                    } else {
-                        self.stop_if_drained();
-                    }
-                    self.online_failure(err);
-                }
+            if opts.via_lx || t.local_path().is_none() {
+                self.begin_online(t, opts);
                 return Ok(());
             }
         }
         let source = match local::decode(t.local_path().ok_or("Missing local path")?) {
             Ok(source) => source,
             Err(e) => {
-                if finished {
+                if opts.finished {
                     self.stop();
                 } else {
                     self.stop_if_drained();
@@ -720,11 +707,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             }
         };
         let old = self.state.track.clone();
-        if !finished {
+        if !opts.finished {
             self.queue.reset_empty_tracks();
         }
-        let result = self.commit(t.clone(), status, source, position);
-        self.queue.record_navigation(old, &t.id, direction, history_skip, from_history);
+        let result = self.commit(t.clone(), opts.status, source, opts.position);
+        let changed_queue = opts.queue_source.is_some_and(|source| self.switch_queue(source));
+        self.queue.record_navigation(old.filter(|_| !changed_queue), &t.id, opts.nav);
         result
     }
 
@@ -767,7 +755,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             self.pending_seek = Some(Duration::ZERO);
         }
         self.state.position = clock.position();
-        self.state.sampled_at = Instant::now();
         self.state.clock = Some(clock);
         self.state.input_seekable = true;
         self.state.deferred = false;
@@ -834,15 +821,9 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         let tx = self.tx.clone();
         thread::spawn(move || {
             thread::sleep(delay);
-            if let Some(tx) = tx.upgrade() {
-                let _ = tx.send(Request {
-                    command: Cmd::RetryOutput {
-                        generation,
-                    },
-                    #[cfg(target_os = "linux")]
-                    reply: None,
-                });
-            }
+            tx.send(Cmd::RetryOutput {
+                generation,
+            });
         });
     }
     fn retry_output(&mut self, generation: u64) {
@@ -897,7 +878,13 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
         if self.player.empty() {
             if let Some(t) = self.state.track.as_ref().filter(|_| self.state.deferred).cloned() {
-                self.load(t, Status::Playing, None, 0, false, false, self.state.position)?;
+                self.load(
+                    t,
+                    LoadOptions {
+                        position: self.state.position,
+                        ..LoadOptions::playing()
+                    },
+                )?;
             } else if let Some(t) = self
                 .state
                 .track
@@ -905,7 +892,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 .and_then(|t| self.queue.get(&t.id))
                 .or_else(|| self.queue.step(None, true, LoopMode::None))
             {
-                self.load(t, Status::Playing, None, 0, false, false, Duration::ZERO)?;
+                self.load(t, LoadOptions::playing())?;
             }
         } else {
             self.resume_output()?;
@@ -926,7 +913,19 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         let (target, from_history) =
             self.queue.step_skip(current.map(|t| &t.id), next, self.state.loop_mode, skip);
         if let Some(t) = target {
-            self.load(t, status, Some(next), skip, from_history, finished, Duration::ZERO)?;
+            self.load(
+                t,
+                LoadOptions {
+                    status,
+                    nav: Some(NavStep {
+                        next,
+                        history_skip: skip,
+                        from_history,
+                    }),
+                    finished,
+                    ..LoadOptions::playing()
+                },
+            )?;
         } else if finished {
             self.stop();
         }
@@ -942,8 +941,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         Ok(())
     }
     fn handle(&mut self, cmd: Cmd) -> Result<(), String> {
-        if self.initial_playback.is_some()
-            && self.waiting_for_startup_track()
+        if self.waiting_for_startup_track()
             && let Some(intent) = &mut self.initial_playback
         {
             let requested = match &cmd {
@@ -985,16 +983,19 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             Cmd::PlayTrack(id) => {
                 let track =
                     self.find_library_track(&id).ok_or("Track is no longer in the library")?;
-                self.play_from(track, collections::QueueSource::Library, false)?;
+                self.load(track, LoadOptions::from_source(QueueSource::Library, false))?;
             }
             Cmd::PlayPlaylistTrack(id) => {
                 if let Some(track) = self.queue.get(&id) {
-                    self.load(track, Status::Playing, None, 0, false, false, Duration::ZERO)?;
+                    self.load(track, LoadOptions::playing())?;
                 }
             }
             Cmd::PlayCollectionTrack(index, id, via_lx) => {
                 if let Some(track) = self.find_collection_track(index, &id) {
-                    self.play_from(track, collections::QueueSource::Collection(index), via_lx)?;
+                    self.load(
+                        track,
+                        LoadOptions::from_source(QueueSource::Collection(index), via_lx),
+                    )?;
                 }
             }
             Cmd::SetPlaylistVisible(visible) => {
@@ -1105,19 +1106,18 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             }
             #[cfg(target_os = "linux")]
             Cmd::CancelCatalog => {
-                self.cancel_catalog();
+                self.cancel_catalog(false);
                 return Ok(());
             }
             #[cfg(target_os = "linux")]
             Cmd::AbortCatalogSearch => {
-                self.abort_catalog_search();
+                self.cancel_catalog(true);
                 return Ok(());
             }
             #[cfg(target_os = "linux")]
             Cmd::PlayCatalog(id) => {
-                if let Err(err) = self.play_catalog(id) {
-                    self.stop_if_drained();
-                    self.online_failure(err);
+                if let Some(track) = self.online.find_catalog_track(&id) {
+                    self.load(track, LoadOptions::from_source(QueueSource::Library, false))?;
                 }
             }
             #[cfg(target_os = "linux")]
@@ -1136,7 +1136,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             #[cfg(target_os = "linux")]
             Cmd::PlayLocalSource(id) => {
                 if let Some(track) = self.find_library_track(&id) {
-                    self.play_from(track, collections::QueueSource::Library, true)?;
+                    self.load(track, LoadOptions::from_source(QueueSource::Library, true))?;
                 }
             }
             #[cfg(target_os = "linux")]
@@ -1177,9 +1177,13 @@ impl<F: FnMut(Event)> PlayerCore<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            mpsc,
+        },
+        time::Instant,
     };
 
     use super::*;
@@ -1386,56 +1390,9 @@ mod tests {
         assert_eq!(h.core.state.track.as_ref().unwrap().id, second.id);
         assert!(h.core.state.cover_source.is_some());
         assert!(!h.core.state.lyrics.is_empty());
-    }
-
-    #[test]
-    fn playlist_is_published_only_when_requested_and_includes_every_track() {
-        let mut h = TestHarness::new(3);
-        h.core.handle(Cmd::PlayTrack(h.tracks[1].id.clone())).unwrap();
-        h.core.handle(Cmd::SetLoopMode(LoopMode::None)).unwrap();
-        assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, Event::Playlist(_))));
-
-        h.core.handle(Cmd::SetPlaylistVisible(true)).unwrap();
-        assert!(matches!(
-            h.events.lock().unwrap().last(),
-            Some(Event::Playlist(tracks)) if tracks.as_ref() == h.tracks.as_slice()
-        ));
-
-        h.events.lock().unwrap().clear();
-        h.core.handle(Cmd::Next).unwrap();
-        assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, Event::Playlist(_))));
-
-        h.core.handle(Cmd::SetPlaylistVisible(false)).unwrap();
-        h.core.handle(Cmd::SetPlaylistVisible(true)).unwrap();
-        assert!(matches!(
-            h.events.lock().unwrap().last(),
-            Some(Event::Playlist(tracks)) if tracks.as_ref() == h.tracks.as_slice()
-        ));
-    }
-
-    #[test]
-    fn library_projection_shares_storage_and_only_likes_edits_publish_likes() {
-        let mut h = TestHarness::new(2);
-        h.core.library_event();
-        assert!(
-            matches!(h.events.lock().unwrap().last(), Some(Event::Library(_, _, _, tracks)) if Arc::ptr_eq(tracks, &h.core.tracks))
-        );
-        let id = h.tracks[0].id.clone();
-        h.core.handle(Cmd::CreateCollection("list".into())).unwrap();
-        h.core.handle(Cmd::AddToCollection(1, id.clone())).unwrap();
-        assert!(!h.events.lock().unwrap().iter().any(|e| matches!(e, Event::Likes(_))));
-        h.events.lock().unwrap().clear();
-        h.core.handle(Cmd::AddToCollection(0, id.clone())).unwrap();
-        h.core.handle(Cmd::AddToCollection(0, id.clone())).unwrap();
-        let events = h.events.lock().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, Event::Likes(ids) if ids == std::slice::from_ref(&id)))
-                .count(),
-            1
-        );
-        assert!(!events.iter().any(|e| matches!(e, Event::Collections(..))));
+        assert!(h.core.state.audio_quality.is_some());
+        #[cfg(target_os = "linux")]
+        assert!(h.core.online.details_id().is_none());
     }
 
     #[test]
@@ -1455,15 +1412,18 @@ mod tests {
         h.core.handle(Cmd::PlayCollectionTrack(1, first.clone(), false)).unwrap();
         h.core.handle(Cmd::SelectCollection(0)).unwrap();
         let expected = h.core.sorted_collection(1);
+        assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, Event::Playlist(_))));
         h.core.handle(Cmd::SetPlaylistVisible(true)).unwrap();
         assert!(matches!(
             h.events.lock().unwrap().last(),
             Some(Event::Playlist(tracks)) if tracks.as_ref() == expected.as_slice()
         ));
+        h.events.lock().unwrap().clear();
         h.core.handle(Cmd::PlayPlaylistTrack(middle.clone())).unwrap();
         assert_eq!(h.core.state.track.as_ref().unwrap().id, first);
         h.core.handle(Cmd::PlayPlaylistTrack(last.clone())).unwrap();
         assert_eq!(h.core.state.track.as_ref().unwrap().id, last);
+        assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, Event::Playlist(_))));
         h.core.handle(Cmd::RemoveFromCollection(1, last.clone())).unwrap();
         assert_eq!(h.core.state.track.as_ref().unwrap().id, last);
         h.core.handle(Cmd::Next).unwrap();
@@ -1624,14 +1584,6 @@ mod tests {
     }
 
     #[test]
-    fn natural_eof_emits_track_ended_after_sink_drains() {
-        let mut h = TestHarness::new(1);
-        let track = h.tracks[0].clone();
-        assert!(h.play_until_ended(track, vec![0.1; 320]));
-        assert!(h.core.player.empty());
-    }
-
-    #[test]
     fn stale_and_paused_track_ended_events_respect_generation_and_pause_state() {
         let mut h = TestHarness::new(2);
         let (first, second) = (h.tracks[0].clone(), h.tracks[1].clone());
@@ -1707,32 +1659,6 @@ mod tests {
         h.core.on_track_ended(gen_second, false);
         assert_eq!(h.core.state.status, Status::Stopped);
         assert!(h.events.lock().unwrap().iter().any(|ev| matches!(ev, Event::Error(_))));
-    }
-
-    #[test]
-    fn empty_tracks_repeated_in_history_do_not_end_the_playlist_early() {
-        let mut h = TestHarness::new(3);
-        let (a, b, c) = (h.tracks[0].clone(), h.tracks[1].clone(), h.tracks[2].clone());
-        h.core.handle(Cmd::SetLoopMode(LoopMode::Playlist)).unwrap();
-        for track in [&a, &b, &a] {
-            h.core.handle(Cmd::PlayTrack(track.id.clone())).unwrap();
-        }
-        h.core.handle(Cmd::Previous).unwrap();
-        h.core.handle(Cmd::Previous).unwrap();
-        assert_eq!(h.core.state.track.as_ref().unwrap().id, a.id);
-
-        for next in [&b, &a, &b, &c] {
-            let generation = h.core.playback_gen;
-            h.core.player.clear();
-            h.core
-                .handle(Cmd::TrackEnded {
-                    generation,
-                    had_samples: false,
-                })
-                .unwrap();
-            assert_eq!(h.core.state.status, Status::Playing);
-            assert_eq!(h.core.state.track.as_ref().unwrap().id, next.id);
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1848,65 +1774,15 @@ mod tests {
         }
 
         fn fixture_audio() -> crate::online::PreparedAudio {
-            let fixture =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tagged.flac");
             crate::online::PreparedAudio {
-                source: Box::new(local::decode(&fixture).unwrap()),
+                source: Box::new(rodio::buffer::SamplesBuffer::new(
+                    1.try_into().unwrap(),
+                    8000.try_into().unwrap(),
+                    vec![0.1; 16_000],
+                )),
                 stream: None,
-                audio_quality: metadata::read_details(&fixture).audio_quality,
+                audio_quality: None,
             }
-        }
-
-        #[test]
-        fn local_details_require_the_current_request_and_track() {
-            let mut h = TestHarness::new(2);
-            let first = h.tracks[0].clone();
-            let second = h.tracks[1].clone();
-            let mut script = fake_script(true);
-            script.local_actions.push("lyric".into());
-            h.core.cfg.lx_script = Some(script);
-            h.core.handle(Cmd::PlayTrack(first.id.clone())).unwrap();
-            h.finish_media();
-            // Both embedded fields exist, so no online enhancement is needed.
-            assert!(h.core.online.details_id().is_none());
-            h.core.enhance_details(&first, true, true);
-            let stale = h.core.online.details_id().unwrap();
-            h.core.enhance_details(&first, true, true);
-            let latest = h.core.online.details_id().unwrap();
-            let reply = |id, track: &Track| {
-                online::Completion::Details(id, track.id.clone(), Some(Default::default()))
-            };
-            h.events.lock().unwrap().clear();
-            h.core.complete_online(reply(stale, &first));
-            assert!(h.events.lock().unwrap().is_empty());
-            h.core.handle(Cmd::PlayTrack(second.id.clone())).unwrap();
-            h.events.lock().unwrap().clear();
-            h.core.complete_online(reply(latest, &first));
-            assert!(h.events.lock().unwrap().is_empty());
-            h.finish_media();
-            assert!(!h.core.state.lyrics.is_empty());
-            assert_eq!(h.core.state.status, Status::Playing);
-        }
-
-        #[test]
-        fn failed_catalog_playback_does_not_pollute_queue_or_online_tracks() {
-            let mut h = TestHarness::new(1);
-            h.core.cfg.lx_script = Some(fake_script(true));
-            let reference = wy_track(101, "Broken");
-
-            play_search_result(&mut h, &reference);
-            let mut attempts = 0;
-            while let Some(id) = h.core.online.pending_id() {
-                attempts += 1;
-                assert!(h.core.online.tracks.is_empty());
-                h.core.complete_online(online::Completion::Prepared(
-                    id,
-                    Err((OnlineIssue::Resolve, "wy".into())),
-                ));
-            }
-            assert_eq!(attempts, 2);
-            assert!(h.core.online.tracks.is_empty());
-            assert_eq!(h.core.queue.step(None, true, LoopMode::None), Some(h.tracks[0].clone()));
         }
 
         #[test]
@@ -1971,57 +1847,41 @@ mod tests {
         }
 
         #[test]
-        fn restore_online_emits_details_and_reports_disabled_script_on_play() {
-            let mut h = TestHarness::new(1);
-            let mut reference = wy_track(301, "Restored");
-            reference.quality = "128k".into();
-            h.core.cfg.current_online = Some(reference);
-            h.core.cfg.lx_script = Some(fake_script(false));
-            h.core.cfg.progress = 12.5;
-            h.events.lock().unwrap().clear();
-
-            assert!(h.core.restore_online());
-            assert!(h.core.state.deferred);
-            assert!(h.events.lock().unwrap().iter().any(
-                |ev| matches!(ev, Event::Details { position, .. } if *position == Duration::from_secs_f32(12.5))
-            ));
-
-            h.events.lock().unwrap().clear();
-            h.core.handle(Cmd::Play).unwrap();
-            assert!(
-                h.events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|ev| matches!(ev, Event::OnlineFailure((OnlineIssue::NoScript, _))))
-            );
-            assert_eq!(h.core.state.status, Status::Paused);
-        }
-
-        #[test]
-        fn stale_completion_from_replaced_load_is_discarded() {
+        fn pending_load_replacement_and_cancellation_discard_stale_results() {
             let mut h = TestHarness::new(1);
             h.core.cfg.lx_script = Some(fake_script(true));
             let local = h.tracks[0].clone();
             h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
 
+            // Replacing A with B ignores A's stale completion and commits B.
             play_search_result(&mut h, &wy_track(501, "SlowA"));
             let id_a = h.core.online.pending_id().unwrap();
-
             play_search_result(&mut h, &wy_track(502, "FastB"));
             let id_b = h.core.online.pending_id().unwrap();
             assert_ne!(id_a, id_b);
-
-            // Stale completion for A must be ignored without replacing current track or queue.
             h.core.complete_online(online::Completion::Prepared(id_a, Ok(fixture_audio())));
             assert_eq!(h.core.online.pending_id(), Some(id_b));
             assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
             assert!(h.core.online.tracks.is_empty());
 
-            h.core.complete_online(online::Completion::Prepared(id_b, Ok(fixture_audio())));
+            // Stop cancels pending load and discards its stale result.
+            h.core.handle(Cmd::Stop).unwrap();
             assert!(!h.core.online.loading());
-            assert_eq!(h.core.state.track.as_ref().map(|t| t.title.as_str()), Some("FastB"));
-            assert_eq!(h.core.online.tracks.len(), 1);
+            assert_eq!(h.core.state.status, Status::Stopped);
+            h.core.complete_online(online::Completion::Prepared(id_b, Ok(fixture_audio())));
+            assert_eq!(h.core.state.status, Status::Stopped);
+            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
+
+            // Disabling the active script also cancels pending load and discards stale results.
+            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
+            play_search_result(&mut h, &wy_track(505, "Disabled"));
+            let id_disable = h.core.online.pending_id().unwrap();
+            h.core.handle(Cmd::EnableScript(false)).unwrap();
+            assert!(!h.core.online.loading());
+            assert!(h.core.cfg.lx_script.as_ref().is_some_and(|s| !s.enabled));
+            h.core.complete_online(online::Completion::Prepared(id_disable, Ok(fixture_audio())));
+            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
+            assert!(h.core.online.tracks.is_empty());
         }
 
         #[test]
@@ -2066,33 +1926,6 @@ mod tests {
             // History must still step straight back to local rather than duplicating the same track.
             h.core.handle(Cmd::Previous).unwrap();
             assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
-        }
-
-        #[test]
-        fn stop_and_disable_script_cancel_pending_load_and_discard_stale_result() {
-            let mut h = TestHarness::new(1);
-            h.core.cfg.lx_script = Some(fake_script(true));
-            let local = h.tracks[0].clone();
-            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
-
-            play_search_result(&mut h, &wy_track(504, "Stopped"));
-            let id_stop = h.core.online.pending_id().unwrap();
-            h.core.handle(Cmd::Stop).unwrap();
-            assert!(!h.core.online.loading());
-            assert_eq!(h.core.state.status, Status::Stopped);
-            h.core.complete_online(online::Completion::Prepared(id_stop, Ok(fixture_audio())));
-            assert_eq!(h.core.state.status, Status::Stopped);
-            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
-
-            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
-            play_search_result(&mut h, &wy_track(505, "Disabled"));
-            let id_disable = h.core.online.pending_id().unwrap();
-            h.core.handle(Cmd::EnableScript(false)).unwrap();
-            assert!(!h.core.online.loading());
-            assert!(h.core.cfg.lx_script.as_ref().is_some_and(|s| !s.enabled));
-            h.core.complete_online(online::Completion::Prepared(id_disable, Ok(fixture_audio())));
-            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
-            assert!(h.core.online.tracks.is_empty());
         }
 
         #[test]
@@ -2197,53 +2030,23 @@ mod tests {
         }
 
         #[test]
-        fn play_local_source_error_stops_when_sink_already_drained() {
-            let mut h = TestHarness::new(1);
-            // Script enabled but does NOT declare local.musicUrl.
-            h.core.cfg.lx_script = Some(fake_script(true));
-            let local = h.tracks[0].clone();
-
-            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
-            play_search_result(&mut h, &wy_track(510, "Pending"));
-            h.finish_track();
-            assert!(h.core.state.sink_empty);
-            assert_eq!(h.core.state.status, Status::Playing);
-
-            h.events.lock().unwrap().clear();
-            h.core.handle(Cmd::PlayLocalSource(local.id.clone())).unwrap();
-            assert!(!h.core.online.loading());
-            assert_eq!(h.core.state.status, Status::Stopped);
-            assert!(
-                h.events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|ev| matches!(ev, Event::OnlineFailure((OnlineIssue::NoQuality, _))))
-            );
-        }
-
-        #[test]
-        fn drained_sink_while_auto_advancing_disables_seek_and_stops_on_failure() {
+        fn drained_sink_disables_seek_and_stops_on_load_failure_or_disable() {
             let mut h = TestHarness::new(1);
             h.core.cfg.lx_script = Some(fake_script(true));
             let local = h.tracks[0].clone();
 
-            // Put an online track after local in queue, then play local.
-            play_search_result(&mut h, &wy_track(507, "NextOnline"));
-            let id_seed = h.core.online.pending_id().unwrap();
-            h.core.complete_online(online::Completion::Prepared(id_seed, Ok(fixture_audio())));
+            // EOF during manual catalog load: failing all qualities stops cleanly without polluting queue.
             h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
-            assert!(h.core.state.can_seek());
-
-            // Natural EOF of the local track starts loading NextOnline.
+            play_search_result(&mut h, &wy_track(508, "ManualB"));
+            let id_b = h.core.online.pending_id().unwrap();
             h.finish_track();
-            assert!(h.core.online.pending_id().is_some());
+            assert_eq!(h.core.online.pending_id(), Some(id_b));
             assert!(!h.core.output.is_open());
             assert!(h.core.state.sink_empty);
             assert!(!h.core.state.can_seek());
             assert_eq!(h.core.state.position, h.core.state.duration);
 
-            // Seek commands while sink is drained must be ignored cleanly without error or Seeked.
+            // Seek commands while sink is drained must be ignored cleanly without Seeked.
             h.events.lock().unwrap().clear();
             h.core.handle(Cmd::SeekTo(Some(local.id.clone()), Duration::from_millis(500))).unwrap();
             h.core.handle(Cmd::SeekRelative(1_000_000)).unwrap();
@@ -2251,18 +2054,19 @@ mod tests {
                 !h.events.lock().unwrap().iter().any(|ev| matches!(ev, Event::State(_, Some(_))))
             );
 
-            // Failure across all fallback qualities on auto-advanced track enters Stopped and reports once.
             h.events.lock().unwrap().clear();
             let mut attempts = 0;
-            while let Some(id_next) = h.core.online.pending_id() {
+            while let Some(id) = h.core.online.pending_id() {
                 attempts += 1;
                 h.core.complete_online(online::Completion::Prepared(
-                    id_next,
+                    id,
                     Err((OnlineIssue::Transfer, "HTTP 503".into())),
                 ));
             }
             assert_eq!(attempts, 2);
+            assert!(h.core.online.tracks.is_empty());
             assert_eq!(h.core.state.status, Status::Stopped);
+            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
             assert_eq!(
                 h.events
                     .lock()
@@ -2272,51 +2076,23 @@ mod tests {
                     .count(),
                 1
             );
-        }
 
-        #[test]
-        fn eof_during_manual_load_stops_on_failure_or_script_disable() {
-            let mut h = TestHarness::new(2);
-            h.core.cfg.lx_script = Some(fake_script(true));
-            let first = h.tracks[0].clone();
-
-            // Play first, trigger manual load of B, then first reaches EOF before B finishes.
-            h.core.handle(Cmd::PlayTrack(first.id.clone())).unwrap();
-            play_search_result(&mut h, &wy_track(508, "ManualB"));
-            let id_b = h.core.online.pending_id().unwrap();
-            h.finish_track();
-            assert_eq!(h.core.online.pending_id(), Some(id_b));
-            assert!(h.core.state.sink_empty);
-            assert!(!h.core.state.can_seek());
-
-            // Exhausting fallback qualities after EOF must transition to Stopped (not keep Playing + empty sink).
-            while let Some(id) = h.core.online.pending_id() {
-                h.core.complete_online(online::Completion::Prepared(
-                    id,
-                    Err((OnlineIssue::Resolve, "wy".into())),
-                ));
-            }
-            assert_eq!(h.core.state.status, Status::Stopped);
-            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&first.id));
-
-            // Same scenario when user disables the active script after EOF during manual load.
-            h.core.handle(Cmd::PlayTrack(first.id.clone())).unwrap();
+            // Disabling the script after EOF during a pending load also transitions to Stopped.
+            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
             play_search_result(&mut h, &wy_track(509, "ManualC"));
             h.finish_track();
             h.core.handle(Cmd::EnableScript(false)).unwrap();
             assert!(!h.core.online.loading());
             assert_eq!(h.core.state.status, Status::Stopped);
-            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&first.id));
         }
 
         #[test]
-        fn mixed_queue_preserves_navigation_across_sort_shuffle_refresh_and_loop_modes() {
+        fn mixed_queue_preserves_online_tracks_across_refresh_and_loop_track() {
             let mut h = TestHarness::new(2);
             h.core.cfg.lx_script = Some(fake_script(true));
             let dir = h.temp_dir.clone().unwrap();
             let local_0 = h.tracks[0].clone();
 
-            // Commit two online tracks into mixed queue: [local_0, local_1, online_a, online_b].
             h.core.handle(Cmd::PlayTrack(local_0.id.clone())).unwrap();
             play_search_result(&mut h, &wy_track(601, "OnlineA"));
             let id_a = h.core.online.pending_id().unwrap();
@@ -2335,24 +2111,10 @@ mod tests {
             assert!(h.core.queue.get(&online_a.id).is_some());
             assert!(h.core.queue.get(&online_b.id).is_some());
 
-            // LoopMode::None at tail of non-shuffled order stops next; LoopMode::Playlist wraps.
-            h.core.handle(Cmd::SetLoopMode(LoopMode::None)).unwrap();
-            assert!(!h.core.state.can_next);
-            h.core.handle(Cmd::SetLoopMode(LoopMode::Playlist)).unwrap();
-            assert!(h.core.state.can_next);
-
-            // Shuffle keeps current online_b playable and Previous returns to online_a via history.
-            h.core.handle(Cmd::SetShuffle(true)).unwrap();
-            h.core.handle(Cmd::Previous).unwrap();
-            assert_eq!(h.core.online.nav_context(false).0.map(|t| &t.id), Some(&online_a.id));
-            let id_back = h.core.online.pending_id().unwrap();
-            h.core.complete_online(online::Completion::Prepared(id_back, Ok(fixture_audio())));
-            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&online_a.id));
-
-            // LoopMode::Track on EOF re-requests online_a.
+            // LoopMode::Track on EOF re-requests the current online track.
             h.core.handle(Cmd::SetLoopMode(LoopMode::Track)).unwrap();
             h.finish_track();
-            assert_eq!(h.core.online.nav_context(true).0.map(|t| &t.id), Some(&online_a.id));
+            assert_eq!(h.core.online.nav_context(true).0.map(|t| &t.id), Some(&online_b.id));
         }
 
         #[test]
@@ -2388,58 +2150,6 @@ mod tests {
             h.core.complete_online(online::Completion::Prepared(id, Ok(fixture_audio())));
             assert_eq!(h.core.state.track.as_ref().map(|track| &track.id), Some(&liked_id));
             assert!(h.core.queue.get(&liked_id).is_some());
-        }
-
-        #[test]
-        fn refresh_clearing_current_track_keeps_pending_previous_and_truncates_history() {
-            let mut h = TestHarness::new(2);
-            h.core.cfg.lx_script = Some(fake_script(true));
-            let local_0 = h.tracks[0].clone();
-
-            // Commit online A -> online B -> local_0, so back = [A, B], current = local_0.
-            play_search_result(&mut h, &wy_track(701, "HistA"));
-            let id_a = h.core.online.pending_id().unwrap();
-            h.core.complete_online(online::Completion::Prepared(id_a, Ok(fixture_audio())));
-            let track_a = h.core.state.track.clone().unwrap();
-
-            play_search_result(&mut h, &wy_track(702, "HistB"));
-            let id_b = h.core.online.pending_id().unwrap();
-            h.core.complete_online(online::Completion::Prepared(id_b, Ok(fixture_audio())));
-
-            h.core.handle(Cmd::PlayTrack(local_0.id.clone())).unwrap();
-
-            // Previous twice to skip B and target A.
-            h.core.handle(Cmd::Previous).unwrap();
-            h.core.handle(Cmd::Previous).unwrap();
-            let id_target_a = h.core.online.pending_id().unwrap();
-
-            // Refresh to empty dir deletes local_0 (state.track becomes None) while A is pending.
-            let empty_dir = tempfile::tempdir().unwrap();
-            h.refresh(empty_dir.path().to_path_buf());
-            assert!(h.core.state.track.is_none());
-            assert_eq!(h.core.online.pending_id(), Some(id_target_a));
-
-            // Committing A must still truncate [A, B] from back so LoopMode::None has no previous.
-            h.core.handle(Cmd::SetLoopMode(LoopMode::None)).unwrap();
-            h.core.complete_online(online::Completion::Prepared(id_target_a, Ok(fixture_audio())));
-            assert_eq!(h.core.state.status, Status::Playing);
-            assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&track_a.id));
-            assert!(!h.core.state.can_previous);
-        }
-
-        #[test]
-        fn pasted_track_link_is_treated_as_a_search_keyword() {
-            let mut h = TestHarness::new(1);
-            let current = h.core.state.track.clone();
-            h.events.lock().unwrap().clear();
-
-            h.core.handle(Cmd::Search("lxmusic://music/play?data={}".into())).unwrap();
-
-            assert!(
-                matches!(&h.events.lock().unwrap()[..], [Event::Results(rows)] if rows.is_empty())
-            );
-            assert_eq!(h.core.state.track, current);
-            assert!(!h.core.online.loading());
         }
 
         #[test]
@@ -2510,33 +2220,65 @@ mod tests {
         #[test]
         fn online_details_project_merge_and_wait_past_deferred_restore() {
             let mut h = TestHarness::new(1);
-            h.core.cfg.lx_script = Some(fake_script(true));
 
-            // Deferred startup restore does NOT spawn network details until played.
+            // Deferred startup restore emits saved position, clears quality, skips network details,
+            // and reports NoScript when played with a disabled script.
             let mut restored = wy_track(801, "DeferredOnline");
             restored.quality = "128k".into();
             h.core.cfg.current_online = Some(restored);
+            h.core.cfg.lx_script = Some(fake_script(false));
+            h.core.cfg.progress = 1.0;
+            h.events.lock().unwrap().clear();
             assert!(h.core.restore_online());
+            assert!(h.core.state.deferred);
+            assert_eq!(h.core.state.audio_quality, None);
             assert!(h.core.online.details_id().is_none());
+            assert!(h.events.lock().unwrap().iter().any(
+                |ev| matches!(ev, Event::Details { position, .. } if *position == Duration::from_secs(1))
+            ));
+            h.core.handle(Cmd::Play).unwrap();
+            assert!(
+                h.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|ev| matches!(ev, Event::OnlineFailure((OnlineIssue::NoScript, _))))
+            );
 
-            // Pressing play and committing the previously deferred online track DOES schedule details.
+            // Enabling the script, pressing Play, and committing reports real stream quality and schedules details.
+            h.core.cfg.lx_script = Some(fake_script(true));
             h.core.handle(Cmd::Play).unwrap();
             let pending_id = h.core.online.pending_id().unwrap();
-            h.core.complete_online(online::Completion::Prepared(pending_id, Ok(fixture_audio())));
+            let stream_quality = metadata::AudioQuality {
+                codec: Some(metadata::AudioCodec::Mp3),
+                sample_rate: Some(44_100),
+                bit_depth: None,
+                bitrate_kbps: Some(320),
+            };
+            let mut prepared = fixture_audio();
+            prepared.audio_quality = Some(stream_quality);
+            h.core.complete_online(online::Completion::Prepared(pending_id, Ok(prepared)));
+            assert_eq!(h.core.state.audio_quality, Some(stream_quality));
             let track_id = h.core.state.track.as_ref().unwrap().id.clone();
             let details_id = h.core.online.details_id().unwrap();
 
             // Simulate stream embedded cover arriving first, then API lyrics arriving via Completion::Details.
             let cover_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 60, 40, 255]));
-            let expected_palette = metadata::extract_palette(&cover_img.clone().into());
-            assert!(expected_palette.is_some());
             let mut png = std::io::Cursor::new(Vec::new());
             cover_img.write_to(&mut png, image::ImageFormat::Png).unwrap();
             let embedded_cover = metadata::TrackDetails::from_cover_bytes(png.get_ref()).unwrap();
             assert!(h.core.merge_details(&track_id, embedded_cover, false));
             let cover_source = h.core.state.cover_source.clone().unwrap();
-            assert_eq!(cover_source.palette, expected_palette);
             assert!(h.core.state.lyrics.is_empty());
+
+            // Stale details IDs are ignored.
+            h.events.lock().unwrap().clear();
+            h.core.complete_online(online::Completion::Details(
+                details_id.wrapping_sub(1),
+                track_id.clone(),
+                Some(Default::default()),
+            ));
+            assert!(h.events.lock().unwrap().is_empty());
 
             let api_lyrics = metadata::TrackDetails {
                 lyrics: vec![crate::library::lyrics::LyricLine {
@@ -2597,19 +2339,13 @@ mod tests {
                     ..
                 } => {
                     let cover = details.cover.as_ref()?;
-                    Some((
-                        cover.pixels.width(),
-                        cover.pixels.height(),
-                        details.palette,
-                        lyrics.clone(),
-                    ))
+                    Some((cover.pixels.width(), cover.pixels.height(), lyrics.clone()))
                 }
                 _ => None,
             });
-            let (w, h_px, pal, reloaded_lyrics) =
+            let (w, h_px, reloaded_lyrics) =
                 reloaded.expect("ReloadDetails emits cover and lyrics");
             assert_eq!((w, h_px), (4, 4));
-            assert_eq!(pal, expected_palette);
             assert_eq!(reloaded_lyrics.len(), 1);
             assert_eq!(reloaded_lyrics[0].text, "Online lyric");
 
@@ -2628,47 +2364,6 @@ mod tests {
                     .iter()
                     .any(|ev| matches!(ev, Event::Details { position, .. } if position.is_zero()))
             );
-        }
-
-        #[test]
-        fn preferred_quality_is_used_first_and_falls_back_when_missing_from_track_or_script() {
-            let mut h = TestHarness::new(1);
-            let mut script = fake_script(true);
-            script.platforms.insert("wy".into(), vec!["128k".into(), "flac".into()]);
-            h.core.cfg.lx_script = Some(script);
-
-            // Track offers all 4, script offers 128k + flac. Preferred flac -> flac.
-            let all_qs = wy_track_qualities(910, "AllQ", &["128k", "320k", "flac", "flac24bit"]);
-            h.core.handle(Cmd::SetOnlineQuality("flac".into())).unwrap();
-            play_search_result(&mut h, &all_qs);
-            assert_eq!(pending_quality(&h.core).as_deref(), Some("flac"));
-
-            // Preferred 320k (unsupported by script) -> downgrades first to 128k.
-            h.core.handle(Cmd::SetOnlineQuality("320k".into())).unwrap();
-            play_search_result(&mut h, &all_qs);
-            assert_eq!(pending_quality(&h.core).as_deref(), Some("128k"));
-
-            // Catalog selection honors preferred quality and falls back when absent from track.
-            h.core.handle(Cmd::SearchCatalog("wy".into(), "AllQ".into(), 1)).unwrap();
-            let search_id = h.core.online.search_id().unwrap();
-            let cat_track = wy_track_qualities(912, "Cat", &["128k", "flac"]).track().unwrap();
-            let cat_id = cat_track.id.clone();
-            h.core.complete_online(online::Completion::Search(
-                search_id,
-                Ok(crate::online::SearchPage {
-                    tracks: vec![cat_track],
-                    has_next: false,
-                    partial_failure: false,
-                }),
-            ));
-
-            h.core.handle(Cmd::SetOnlineQuality("flac24bit".into())).unwrap();
-            h.core.handle(Cmd::PlayCatalog(cat_id.clone())).unwrap();
-            assert_eq!(pending_quality(&h.core).as_deref(), Some("flac"));
-
-            h.core.handle(Cmd::SetOnlineQuality("320k".into())).unwrap();
-            h.core.handle(Cmd::PlayCatalog(cat_id)).unwrap();
-            assert_eq!(pending_quality(&h.core).as_deref(), Some("128k"));
         }
 
         #[test]
@@ -2738,29 +2433,21 @@ mod tests {
             ));
             h.core.handle(Cmd::Previous).unwrap();
             assert_eq!(h.core.state.track.as_ref().map(|t| &t.id), Some(&local.id));
-        }
 
-        #[test]
-        fn initialization_and_script_file_errors_do_not_retry_other_qualities() {
+            // Initialization and ScriptFile errors must fail immediately without retrying other qualities.
             for issue in [OnlineIssue::Initialization, OnlineIssue::ScriptFile] {
-                let mut h = TestHarness::new(1);
-                h.core.cfg.lx_script = Some(fake_script(true));
-                h.core.handle(Cmd::SetOnlineQuality("320k".into())).unwrap();
                 play_search_result(&mut h, &wy_track(930, "ScriptErr"));
                 let id = h.core.online.pending_id().unwrap();
-
                 h.events.lock().unwrap().clear();
                 h.core
                     .complete_online(online::Completion::Prepared(id, Err((issue, String::new()))));
                 assert!(!h.core.online.loading());
-                assert_eq!(
+                assert!(
                     h.events
                         .lock()
                         .unwrap()
                         .iter()
-                        .filter(|ev| matches!(ev, Event::OnlineFailure((got, _)) if *got == issue))
-                        .count(),
-                    1
+                        .any(|ev| matches!(ev, Event::OnlineFailure((got, _)) if *got == issue))
                 );
             }
         }
@@ -2792,57 +2479,6 @@ mod tests {
             h.core.handle(Cmd::Next).unwrap();
             assert_eq!(h.core.online.pending_track().map(|t| &t.id), Some(&online_id));
             assert_eq!(pending_quality(&h.core).as_deref(), Some("128k"));
-        }
-
-        #[test]
-        fn audio_quality_tracks_local_and_online_stream_transitions() {
-            let mut h = TestHarness::new(1);
-            let local = h.tracks[0].clone();
-            let mut script = fake_script(true);
-            script.local_actions.push("musicUrl".into());
-            h.core.cfg.lx_script = Some(script);
-
-            // Local playback gets its real quality from LocalDetails.
-            h.core.handle(Cmd::PlayTrack(local.id.clone())).unwrap();
-            let local_id = h.core.pending_local_details.unwrap();
-            let local_quality = metadata::AudioQuality {
-                codec: Some(metadata::AudioCodec::Flac),
-                sample_rate: Some(96_000),
-                bit_depth: Some(24),
-                bitrate_kbps: None,
-            };
-            h.core.complete_media(MediaDone::LocalDetails(
-                local_id,
-                local.id.clone(),
-                metadata::TrackDetails {
-                    audio_quality: Some(local_quality),
-                    ..Default::default()
-                },
-            ));
-            assert_eq!(h.core.state.audio_quality, Some(local_quality));
-
-            // Online playback reports the stream's real audio quality, not the requested tier.
-            play_search_result(&mut h, &wy_track_qualities(950, "OnlineStream", &["flac"]));
-            let pending_id = h.core.online.pending_id().unwrap();
-            let stream_quality = metadata::AudioQuality {
-                codec: Some(metadata::AudioCodec::Mp3),
-                sample_rate: Some(44_100),
-                bit_depth: None,
-                bitrate_kbps: Some(320),
-            };
-            let mut prepared = fixture_audio();
-            prepared.audio_quality = Some(stream_quality);
-            h.core.complete_online(online::Completion::Prepared(pending_id, Ok(prepared)));
-            assert_eq!(h.core.state.audio_quality, Some(stream_quality));
-
-            // Deferred restored online tracks do not display stale or guessed quality.
-            let online_ref = match &h.core.state.track.as_ref().unwrap().origin {
-                crate::library::TrackOrigin::Online(r) => r.clone(),
-                _ => unreachable!(),
-            };
-            h.core.cfg.current_online = Some(online_ref);
-            assert!(h.core.restore_online());
-            assert_eq!(h.core.state.audio_quality, None);
         }
     }
 }

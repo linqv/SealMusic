@@ -1,8 +1,8 @@
 // Native LX utilities run inside the limited worker. Check sizes before allocating
 // outside the QuickJS heap, especially for decompression and random bytes.
-use std::io::Write;
+use std::io::{Read, Write};
 
-use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rquickjs::{Ctx, Function, Object, Result, TypedArray};
 
 use super::{
@@ -54,25 +54,13 @@ fn zlib<'js>(ctx: Ctx<'js>, input: TypedArray<u8>, inflate: bool) -> Result<Type
     let input = bytes(&input)?;
     let error = || js_error("invalid zlib stream or output limit exceeded");
     let output = if inflate {
-        let mut decoder = Decompress::new(true);
         let mut output = Vec::new();
-        let mut block = [0; 8192];
-        loop {
-            let before = decoder.total_in() as usize;
-            let status = decoder
-                .decompress(&input[before..], &mut block, FlushDecompress::None)
-                .map_err(|_| error())?;
-            let count = decoder.total_out() as usize - output.len();
-            if count > LIMIT - output.len() {
-                return Err(error());
-            }
-            output.extend_from_slice(&block[..count]);
-            if status == Status::StreamEnd {
-                break;
-            }
-            if count == 0 && before == decoder.total_in() as usize {
-                return Err(error());
-            }
+        ZlibDecoder::new(input)
+            .take((LIMIT + 1) as u64)
+            .read_to_end(&mut output)
+            .map_err(|_| error())?;
+        if output.len() > LIMIT {
+            return Err(error());
         }
         output
     } else {

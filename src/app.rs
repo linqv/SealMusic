@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     collections::HashSet,
     rc::Rc,
     sync::{
@@ -17,11 +17,12 @@ use crate::{
     library::{
         Track, TrackId,
         lyrics::{LyricLine, group_for_display},
+        metadata::CoverImage,
     },
     player::{
         self,
         command::{Controls, PlayerCommand as Cmd},
-        state::{PlaybackEvent as Event, PositionReader, SharedState, Status},
+        state::{PlaybackEvent as Event, PlaybackState, SharedState, Status},
     },
     slint_types::*,
 };
@@ -33,7 +34,6 @@ const KARAOKE_MAX_TICK_MS: u64 = 200;
 const LYRIC_MIN_WAIT_MS: u64 = 8;
 const LYRIC_MAX_WAIT_MS: u64 = 1000;
 const WORD_PROGRESS_MAX_STEPS: f32 = 24.0;
-const COLLAPSED_COVER_DIMENSION: u32 = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WordSpan {
@@ -136,86 +136,28 @@ struct LyricCursor {
     line_index: i32,
     word_index: i32,
     word_progress: f32,
-    sweeping: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LyricHint {
-    line: usize,
-    word: usize,
-}
-
-struct PreparedLyrics {
-    duration: f32,
-    timeline: Rc<[LineTiming]>,
-    model: slint::ModelRc<LyricItem>,
-}
-
-type LyricTimeline = RefCell<Rc<[LineTiming]>>;
-
-fn default_cover() -> slint::Image {
-    thread_local! {
-        static COVER: OnceCell<slint::Image> = const { OnceCell::new() };
-    }
-    COVER.with(|cell| {
-        cell.get_or_init(|| {
-            slint::Image::load_from_svg_data(include_bytes!("../ui/cover.svg")).unwrap()
-        })
-        .clone()
-    })
 }
 
 const INACTIVE_CURSOR: LyricCursor = LyricCursor {
     line_index: -1,
     word_index: -1,
     word_progress: 0.0,
-    sweeping: false,
 };
 
-fn partition_line_with_hint(timeline: &[LineTiming], pos: f32, hint: usize) -> usize {
-    let len = timeline.len();
-    if len == 0 || !pos.is_finite() || pos < timeline[0].start {
-        return 0;
-    }
-    for candidate in [hint, hint.saturating_add(1)] {
-        if candidate < len
-            && timeline[candidate].start <= pos
-            && (candidate + 1 == len || pos < timeline[candidate + 1].start)
-        {
-            return candidate + 1;
-        }
-    }
-    timeline.partition_point(|line| line.start <= pos)
+fn wait_delay(pos: f32, next_ts: Option<f32>, max_ms: u64) -> Option<Duration> {
+    next_ts.map(|ts| {
+        let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
+        Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, max_ms))
+    })
 }
 
-fn partition_word_with_hint(words: &[WordSpan], pos: f32, hint: usize) -> usize {
-    let len = words.len();
-    if len == 0 || !pos.is_finite() || pos < words[0].start {
-        return 0;
-    }
-    for candidate in [hint, hint.saturating_add(1)] {
-        if candidate < len
-            && words[candidate].start <= pos
-            && (candidate + 1 == len || pos < words[candidate + 1].start)
-        {
-            return candidate + 1;
-        }
-    }
-    words.partition_point(|w| w.start <= pos)
-}
-
-fn resolve_lyric_step(
-    timeline: &[LineTiming],
-    pos: f32,
-    hint: LyricHint,
-) -> (LyricCursor, Option<Duration>, LyricHint) {
+fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option<Duration>) {
     if timeline.is_empty() {
-        return (INACTIVE_CURSOR, None, LyricHint::default());
+        return (INACTIVE_CURSOR, None);
     }
-    let next_line_idx = partition_line_with_hint(timeline, pos, hint.line);
+    let next_line_idx = timeline.partition_point(|line| line.start <= pos);
     let active_line =
         next_line_idx.checked_sub(1).filter(|&i| pos >= timeline[i].start && pos < timeline[i].end);
-    let next_line_start = timeline.get(next_line_idx).map(|l| l.start);
 
     let mut next_ts: Option<f32> = None;
     let mut consider = |ts: f32| {
@@ -223,117 +165,56 @@ fn resolve_lyric_step(
             next_ts = Some(next_ts.map_or(ts, |cur| cur.min(ts)));
         }
     };
-    if let Some(ts) = next_line_start {
-        consider(ts);
+    if let Some(next) = timeline.get(next_line_idx) {
+        consider(next.start);
     }
 
     let Some(li) = active_line else {
-        let delay = next_ts.map(|ts| {
-            let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
-            Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, LYRIC_MAX_WAIT_MS))
-        });
-        return (
-            INACTIVE_CURSOR,
-            delay,
-            LyricHint {
-                line: next_line_idx.saturating_sub(1),
-                word: 0,
-            },
-        );
+        return (INACTIVE_CURSOR, wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS));
     };
 
     let line = &timeline[li];
     consider(line.end);
 
-    if line.words.is_empty() {
-        let delay = next_ts.map(|ts| {
-            let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
-            Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, LYRIC_MAX_WAIT_MS))
-        });
+    if line.words.is_empty() || pos < line.words[0].start {
+        if let Some(first) = line.words.first() {
+            consider(first.start);
+        }
         return (
             LyricCursor {
                 line_index: li as i32,
                 word_index: -1,
                 word_progress: 0.0,
-                sweeping: false,
             },
-            delay,
-            LyricHint {
-                line: li,
-                word: 0,
-            },
-        );
-    }
-
-    if pos < line.words[0].start {
-        consider(line.words[0].start);
-        let delay = next_ts.map(|ts| {
-            let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
-            Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, LYRIC_MAX_WAIT_MS))
-        });
-        return (
-            LyricCursor {
-                line_index: li as i32,
-                word_index: -1,
-                word_progress: 0.0,
-                sweeping: false,
-            },
-            delay,
-            LyricHint {
-                line: li,
-                word: 0,
-            },
+            wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS),
         );
     }
 
     if pos >= line.sweep_end {
-        let delay = next_ts.map(|ts| {
-            let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
-            Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, LYRIC_MAX_WAIT_MS))
-        });
         return (
             LyricCursor {
                 line_index: li as i32,
                 word_index: line.words.len() as i32,
                 word_progress: 1.0,
-                sweeping: false,
             },
-            delay,
-            LyricHint {
-                line: li,
-                word: line.words.len().saturating_sub(1),
-            },
+            wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS),
         );
     }
 
-    let word_hint = if li == hint.line {
-        hint.word
-    } else {
-        0
-    };
-    let wi = partition_word_with_hint(&line.words, pos, word_hint).saturating_sub(1);
+    let wi = line.words.partition_point(|w| w.start <= pos).saturating_sub(1);
     let w = line.words[wi];
     if let Some(next_word) = line.words.get(wi + 1) {
         consider(next_word.start);
     }
 
     if pos >= w.end {
-        let delay = next_ts.map(|ts| {
-            let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
-            Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, LYRIC_MAX_WAIT_MS))
-        });
         return (
             LyricCursor {
                 line_index: li as i32,
                 word_index: wi as i32,
                 word_progress: 1.0,
-                sweeping: false,
             },
-            delay,
-            LyricHint {
-                line: li,
-                word: wi,
-            },
+            wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS),
         );
     }
 
@@ -349,37 +230,14 @@ fn resolve_lyric_step(
         w.end
     };
     consider(step_ts);
-    let target_ts = next_ts.unwrap_or(w.end);
-    let wait_ms = ((f64::from(target_ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
-    let delay = Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, KARAOKE_MAX_TICK_MS));
     (
         LyricCursor {
             line_index: li as i32,
             word_index: wi as i32,
             word_progress,
-            sweeping: true,
         },
-        Some(delay),
-        LyricHint {
-            line: li,
-            word: wi,
-        },
+        wait_delay(pos, Some(next_ts.unwrap_or(w.end)), KARAOKE_MAX_TICK_MS),
     )
-}
-
-#[cfg(test)]
-fn find_active_lyric(timeline: &[LineTiming], pos: f32) -> i32 {
-    resolve_lyric_step(timeline, pos, LyricHint::default()).0.line_index
-}
-
-#[cfg(test)]
-fn resolve_lyric_cursor(timeline: &[LineTiming], pos: f32) -> LyricCursor {
-    resolve_lyric_step(timeline, pos, LyricHint::default()).0
-}
-
-#[cfg(test)]
-fn next_lyric_delay(timeline: &[LineTiming], pos: f32, _cursor: LyricCursor) -> Option<Duration> {
-    resolve_lyric_step(timeline, pos, LyricHint::default()).1
 }
 
 fn prev_lyric_target(timeline: &[LineTiming], pos: f32) -> f32 {
@@ -394,39 +252,9 @@ fn next_lyric_target(timeline: &[LineTiming], pos: f32) -> f32 {
     timeline.get(idx).map_or(pos, |l| l.start)
 }
 
-fn min_progress_step(duration: f32, now_playing_open: bool) -> f32 {
-    if !duration.is_finite() || duration <= 0.0 {
-        return 0.5;
-    }
-    let bar_px = if now_playing_open {
-        324.0
-    } else {
-        520.0
-    };
-    (duration / bar_px).clamp(0.2, 1.0)
-}
-
-fn set_progress_exact(playback: &PlaybackGlobal<'_>, pos: f32) {
+fn set_progress(playback: &PlaybackGlobal<'_>, pos: f32) {
     playback.set_progress(pos);
-    let secs = pos.max(0.0).floor() as i32;
-    if secs != playback.get_progress_secs() {
-        playback.set_progress_secs(secs);
-    }
-}
-
-fn sync_progress_quantized(ui: &MainWindow, pos: f32) {
-    let playback = ui.global::<PlaybackGlobal>();
-    let secs = pos.max(0.0).floor() as i32;
-    let secs_changed = secs != playback.get_progress_secs();
-    if secs_changed {
-        playback.set_progress_secs(secs);
-    }
-    let now_playing_open = ui.get_lyrics_visible() || ui.get_playlist_visible();
-    let step = min_progress_step(playback.get_duration(), now_playing_open);
-    let prev = playback.get_progress();
-    if secs_changed || pos < prev || (pos - prev) >= step {
-        playback.set_progress(pos);
-    }
+    playback.set_progress_secs(pos.max(0.0).floor() as i32);
 }
 
 fn apply_karaoke_slices(display: &DisplayGlobal<'_>, timeline: &[LineTiming], cursor: LyricCursor) {
@@ -451,49 +279,30 @@ fn apply_karaoke_slices(display: &DisplayGlobal<'_>, timeline: &[LineTiming], cu
     }
 }
 
-fn sync_active_lyric(ui: &MainWindow, sync: &UiSync, pos: f32) -> (LyricCursor, Option<Duration>) {
+fn sync_active_lyric(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duration> {
     let display = ui.global::<DisplayGlobal>();
     let timeline = sync.timeline.borrow();
-    let (cursor, delay, next_hint) = resolve_lyric_step(&timeline, pos, sync.lyric_hint.get());
-    sync.lyric_hint.set(next_hint);
+    let (cursor, delay) = resolve_lyric_step(&timeline, pos);
     let line_changed = cursor.line_index != display.get_active_lyric_index();
-    if line_changed {
-        display.set_active_lyric_index(cursor.line_index);
-    }
     let word_changed = cursor.word_index != display.get_active_word_index();
-    if word_changed {
-        display.set_active_word_index(cursor.word_index);
-    }
+    display.set_active_lyric_index(cursor.line_index);
+    display.set_active_word_index(cursor.word_index);
     if line_changed || word_changed {
         apply_karaoke_slices(&display, &timeline, cursor);
     }
     if (cursor.word_progress - display.get_active_word_progress()).abs() > f32::EPSILON {
         display.set_active_word_progress(cursor.word_progress);
     }
-    (cursor, delay)
+    delay
 }
 
-fn sync_visible_progress(ui: &MainWindow, sync: &UiSync) {
-    let playback = ui.global::<PlaybackGlobal>();
-    let pos = sync.position_secs();
-    set_progress_exact(&playback, pos);
-    if ui.get_lyrics_visible() {
-        sync_active_lyric(ui, sync, pos);
-    }
-}
-
-fn schedule_lyric_timer(ui: &MainWindow, sync: &Rc<UiSync>) {
+fn arm_lyric_timer(ui: &MainWindow, sync: &Rc<UiSync>, delay: Option<Duration>) {
     let should_run = ui.window().is_visible()
         && !ui.global::<PlaybackGlobal>().get_paused()
         && ui.get_lyrics_visible()
         && !ui.get_now_playing_sliding()
         && !sync.timeline.borrow().is_empty();
-    if !should_run {
-        sync.lyric_timer.stop();
-        return;
-    }
-    let pos = sync.position_secs();
-    let (_, Some(delay)) = sync_active_lyric(ui, sync, pos) else {
+    let Some(delay) = delay.filter(|_| should_run) else {
         sync.lyric_timer.stop();
         return;
     };
@@ -504,11 +313,12 @@ fn schedule_lyric_timer(ui: &MainWindow, sync: &Rc<UiSync>) {
             sync_ref.lyric_timer.stop();
             return;
         };
-        schedule_lyric_timer(&ui, &sync_ref);
+        let next = sync_active_lyric(&ui, &sync_ref, sync_ref.position_secs());
+        arm_lyric_timer(&ui, &sync_ref, next);
     });
 }
 
-fn sync_timers(ui: &MainWindow, sync: &Rc<UiSync>) {
+fn sync_timers(ui: &MainWindow, sync: &Rc<UiSync>, prefetched_delay: Option<Option<Duration>>) {
     let should_run = ui.window().is_visible() && !ui.global::<PlaybackGlobal>().get_paused();
     if !should_run {
         sync.progress_timer.stop();
@@ -531,15 +341,23 @@ fn sync_timers(ui: &MainWindow, sync: &Rc<UiSync>) {
                     sync_ref.lyric_timer.stop();
                     return;
                 }
-                if ui.get_now_playing_sliding() {
-                    return;
+                if !ui.get_now_playing_sliding() {
+                    set_progress(&ui.global::<PlaybackGlobal>(), sync_ref.position_secs());
                 }
-                let pos = sync_ref.position_secs();
-                sync_progress_quantized(&ui, pos);
             },
         );
     }
-    schedule_lyric_timer(ui, sync);
+    let delay = prefetched_delay.unwrap_or_else(|| {
+        if ui.get_lyrics_visible()
+            && !ui.get_now_playing_sliding()
+            && !sync.timeline.borrow().is_empty()
+        {
+            sync_active_lyric(ui, sync, sync.position_secs())
+        } else {
+            None
+        }
+    });
+    arm_lyric_timer(ui, sync, delay);
 }
 
 struct ImmutableTracker;
@@ -552,54 +370,13 @@ impl slint::ModelTracker for ImmutableTracker {
 
 static IMMUTABLE_TRACKER: ImmutableTracker = ImmutableTracker;
 
-struct ImmutableSliceModel<T>(Box<[T]>);
-
-impl<T: Clone + 'static> Model for ImmutableSliceModel<T> {
-    type Data = T;
-
-    fn row_count(&self) -> usize {
-        self.0.len()
-    }
-
-    fn row_data(&self, row: usize) -> Option<T> {
-        self.0.get(row).cloned()
-    }
-
-    fn model_tracker(&self) -> &dyn slint::ModelTracker {
-        &IMMUTABLE_TRACKER
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-fn immutable_model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
-    if items.is_empty() {
-        slint::ModelRc::default()
-    } else {
-        slint::ModelRc::new(ImmutableSliceModel(items.into_boxed_slice()))
-    }
-}
-
 fn format_clock(secs: u64, pad_minutes: bool) -> slint::SharedString {
-    use std::io::Write as _;
-    let mut buf = [0u8; 24];
-    let mins = secs / 60;
-    let rem = secs % 60;
-    let mut cursor = std::io::Cursor::new(&mut buf[..]);
-    let _ = if pad_minutes {
-        write!(cursor, "{mins:02}:{rem:02}")
+    let (mins, rem) = (secs / 60, secs % 60);
+    if pad_minutes {
+        slint::format!("{mins:02}:{rem:02}")
     } else {
-        write!(cursor, "{mins}:{rem:02}")
-    };
-    let len = cursor.position() as usize;
-    let s = std::str::from_utf8(&buf[..len]).unwrap_or("0:00");
-    slint::SharedString::from(s)
-}
-
-fn format_mmss(duration: Duration) -> slint::SharedString {
-    format_clock(duration.as_secs(), true)
+        slint::format!("{mins}:{rem:02}")
+    }
 }
 
 fn song(t: &Track) -> SongInfo {
@@ -608,18 +385,7 @@ fn song(t: &Track) -> SongInfo {
         song_name: t.title.clone(),
         singer: t.artist.clone(),
         album: t.album.clone(),
-        duration: format_mmss(t.duration),
-        is_local: t.local_path().is_some(),
-    }
-}
-
-fn song_row(t: &Track) -> SongInfo {
-    SongInfo {
-        id: t.id.0.clone(),
-        song_name: t.title.clone(),
-        singer: t.artist.clone(),
-        album: slint::SharedString::default(),
-        duration: format_mmss(t.duration),
+        duration: format_clock(t.duration.as_secs(), true),
         is_local: t.local_path().is_some(),
     }
 }
@@ -634,39 +400,7 @@ impl<T: AsRef<[Arc<Track>]> + 'static> Model for TrackListModel<T> {
     }
 
     fn row_data(&self, row: usize) -> Option<SongInfo> {
-        self.0.as_ref().get(row).map(|track| song_row(track))
-    }
-
-    fn model_tracker(&self) -> &dyn slint::ModelTracker {
-        &IMMUTABLE_TRACKER
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-struct LikedTracksModel {
-    set: HashSet<slint::SharedString>,
-}
-
-impl LikedTracksModel {
-    fn new(liked: Vec<TrackId>) -> Self {
-        Self {
-            set: liked.into_iter().map(|id| id.0).collect(),
-        }
-    }
-}
-
-impl Model for LikedTracksModel {
-    type Data = slint::SharedString;
-
-    fn row_count(&self) -> usize {
-        self.set.len()
-    }
-
-    fn row_data(&self, row: usize) -> Option<slint::SharedString> {
-        self.set.iter().nth(row).cloned()
+        self.0.as_ref().get(row).map(|track| song(track))
     }
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
@@ -682,17 +416,14 @@ fn model(tracks: impl AsRef<[Arc<Track>]> + 'static) -> slint::ModelRc<SongInfo>
     slint::ModelRc::new(TrackListModel(tracks))
 }
 
-fn now_playing_expanded(ui: &MainWindow) -> bool {
-    ui.window().is_visible() && (ui.get_lyrics_visible() || ui.get_now_playing_visible())
-}
-
 fn lyrics_should_project(ui: &MainWindow) -> bool {
     ui.window().is_visible()
         && (ui.get_lyrics_visible() || (ui.get_now_playing_visible() && !ui.get_playlist_visible()))
 }
 
-fn build_prepared_lyrics(raw: &[LyricLine], track_duration: f32) -> PreparedLyrics {
-    let grouped = group_for_display(raw, track_duration);
+fn project_lyrics(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duration> {
+    let raw = sync.raw_lyrics.borrow();
+    let grouped = group_for_display(&raw, sync.duration_secs());
     let mut times = Vec::with_capacity(grouped.len());
     let mut lyrics = Vec::with_capacity(grouped.len());
     for line in grouped {
@@ -726,39 +457,23 @@ fn build_prepared_lyrics(raw: &[LyricLine], track_duration: f32) -> PreparedLyri
             words,
         });
     }
-    PreparedLyrics {
-        duration: track_duration,
-        timeline: Rc::from(times),
-        model: immutable_model(lyrics),
-    }
-}
-
-fn project_lyrics(ui: &MainWindow, sync: &UiSync, pos: f32) {
-    let track_duration = sync.duration_secs();
-    let (timeline, model) = {
-        let mut cached = sync.prepared_lyrics.borrow_mut();
-        let needs_rebuild =
-            cached.as_ref().is_none_or(|p| (p.duration - track_duration).abs() > f32::EPSILON);
-        if needs_rebuild {
-            *cached = Some(build_prepared_lyrics(&sync.raw_lyrics.borrow(), track_duration));
-        }
-        let prepared = cached.as_ref().unwrap();
-        (Rc::clone(&prepared.timeline), prepared.model.clone())
-    };
-    *sync.timeline.borrow_mut() = timeline;
-    sync.lyric_hint.set(LyricHint::default());
+    drop(raw);
+    *sync.timeline.borrow_mut() = Rc::from(times);
     sync.lyrics_projected.set(true);
-    sync_active_lyric(ui, sync, pos);
-    ui.global::<DisplayGlobal>().set_lyrics(model);
+    let delay = sync_active_lyric(ui, sync, pos);
+    ui.global::<DisplayGlobal>().set_lyrics(if lyrics.is_empty() {
+        slint::ModelRc::default()
+    } else {
+        slint::ModelRc::new(slint::VecModel::from(lyrics))
+    });
+    delay
 }
 
 fn clear_lyrics_projection(ui: &MainWindow, sync: &UiSync) {
-    *sync.prepared_lyrics.borrow_mut() = None;
     if !sync.lyrics_projected.replace(false) {
         return;
     }
     *sync.timeline.borrow_mut() = Rc::from([]);
-    sync.lyric_hint.set(LyricHint::default());
     let display = ui.global::<DisplayGlobal>();
     display.set_lyrics(Default::default());
     display.set_active_lyric_index(-1);
@@ -771,30 +486,20 @@ fn clear_lyrics_projection(ui: &MainWindow, sync: &UiSync) {
     display.set_active_karaoke_suffix(slint::SharedString::default());
 }
 
-fn sync_lyrics_projection(ui: &MainWindow, sync: &UiSync, pos: Option<f32>) {
+fn sync_lyrics_projection(
+    ui: &MainWindow,
+    sync: &UiSync,
+    pos: Option<f32>,
+) -> Option<Option<Duration>> {
     if lyrics_should_project(ui) {
         if !sync.lyrics_projected.get() {
             let pos = pos.unwrap_or_else(|| sync.position_secs());
-            project_lyrics(ui, sync, pos);
+            return Some(project_lyrics(ui, sync, pos));
         }
+        None
     } else {
         clear_lyrics_projection(ui, sync);
-    }
-}
-
-fn sync_now_playing_artwork(ui: &MainWindow, controls: &Controls, sync: &UiSync) {
-    if now_playing_expanded(ui) {
-        if sync.compact_cover.replace(false) {
-            controls.send(Cmd::ReloadDetails);
-        }
-    } else {
-        let display = ui.global::<DisplayGlobal>();
-        display.set_ambient_dark_image(slint::Image::default());
-        display.set_ambient_light_image(slint::Image::default());
-        display.set_has_ambient_image(false);
-        if sync.full_cover.replace(false) {
-            controls.send(Cmd::ReloadDetails);
-        }
+        Some(None)
     }
 }
 
@@ -805,53 +510,38 @@ fn set_playlist_projection(ui: &MainWindow, controls: &Controls, visible: bool) 
     controls.send(Cmd::SetPlaylistVisible(visible));
 }
 
-fn apply_cover_palette(ui: &MainWindow, palette: Option<crate::library::metadata::CoverPalette>) {
-    let theme = ui.global::<Theme>();
-    let colors = palette.as_ref().map_or(&[][..], |p| p.as_slice());
-    if colors.is_empty() {
-        theme.set_has_cover_palette(false);
-        theme.set_cover_color_count(0);
-        return;
-    }
-    if let Some(&[r, g, b]) = colors.first() {
-        theme.set_cover_color_0(slint::Color::from_rgb_u8(r, g, b));
-    }
-    if let Some(&[r, g, b]) = colors.get(1) {
-        theme.set_cover_color_1(slint::Color::from_rgb_u8(r, g, b));
-    }
-    if let Some(&[r, g, b]) = colors.get(2) {
-        theme.set_cover_color_2(slint::Color::from_rgb_u8(r, g, b));
-    }
-    theme.set_cover_color_count(colors.len() as i32);
-    theme.set_has_cover_palette(true);
-}
-
-fn clear_hidden_details(ui: &MainWindow, controls: &Controls, sync: &UiSync) {
+fn clear_hidden_details(ui: &MainWindow, sync: &UiSync) {
     sync.window_hidden.set(true);
-    sync.details_cleared.set(true);
-    sync.compact_cover.set(false);
-    sync.full_cover.set(false);
     *sync.raw_lyrics.borrow_mut() = Arc::from([]);
-    *sync.prepared_lyrics.borrow_mut() = None;
     let display = ui.global::<DisplayGlobal>();
     display.set_album_image(slint::Image::default());
     display.set_ambient_dark_image(slint::Image::default());
     display.set_ambient_light_image(slint::Image::default());
     display.set_has_ambient_image(false);
-    if !display.get_search_query().is_empty() {
-        controls.send(Cmd::Search(String::new()));
-    }
 }
 
-fn restore_window_details(ui: &MainWindow, controls: &Controls, sync: &UiSync) {
-    sync.window_hidden.set(false);
-    if sync.details_cleared.replace(false) {
-        controls.send(Cmd::ReloadDetails);
+fn show_window(ui: &MainWindow, sync: &Rc<UiSync>) {
+    #[cfg(not(target_os = "linux"))]
+    ui.window().set_minimized(false);
+    let _ = ui.show();
+    if sync.window_hidden.replace(false) {
+        sync.controls.send(Cmd::ReloadDetails);
     }
-    let query = ui.global::<DisplayGlobal>().get_search_query();
-    if !query.is_empty() {
-        controls.send(Cmd::Search(query.into()));
+    set_playlist_projection(
+        ui,
+        &sync.controls,
+        ui.get_playlist_visible() && ui.window().is_visible(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    sync.theme.set_visible(true);
+    let pos = sync.position_secs();
+    set_progress(&ui.global::<PlaybackGlobal>(), pos);
+    let delay = sync_lyrics_projection(ui, sync, Some(pos))
+        .or_else(|| ui.get_lyrics_visible().then(|| sync_active_lyric(ui, sync, pos)));
+    if ui.get_lyrics_visible() {
+        ui.invoke_follow_lyrics();
     }
+    sync_timers(ui, sync, delay);
 }
 
 fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
@@ -860,34 +550,34 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
     match event {
         Event::State(s, seeked) => {
             let prev_duration = sync.duration_secs();
-            *sync.clock.borrow_mut() = s.position_reader();
+            *sync.state.borrow_mut() = Arc::clone(&s);
             let new_duration = s.duration.as_secs_f32();
             display.set_current_song(s.track.as_deref().map(song).unwrap_or_default());
             playback.set_can_seek(s.can_seek());
             playback.set_paused(s.status != Status::Playing);
             playback.set_duration(new_duration);
             let pos = seeked.unwrap_or_else(|| s.position_now()).as_secs_f32();
-            set_progress_exact(&playback, pos);
+            set_progress(&playback, pos);
             playback.set_volume(s.volume);
             playback.set_loop_mode(s.loop_mode.into());
             playback.set_shuffle(s.shuffle);
-            let audio_quality = s.audio_quality.map(|q| q.display_label()).unwrap_or_default();
-            if playback.get_audio_quality() != audio_quality {
-                playback.set_audio_quality(audio_quality);
-            }
-            if sync.lyrics_projected.get() {
+            playback
+                .set_audio_quality(s.audio_quality.map(|q| q.display_label()).unwrap_or_default());
+            let delay = if sync.lyrics_projected.get() {
                 if (new_duration - prev_duration).abs() > f32::EPSILON
                     && !sync.raw_lyrics.borrow().is_empty()
                 {
-                    project_lyrics(ui, sync, pos);
+                    Some(project_lyrics(ui, sync, pos))
                 } else {
-                    sync_active_lyric(ui, sync, pos);
+                    Some(sync_active_lyric(ui, sync, pos))
                 }
-            }
+            } else {
+                Some(None)
+            };
             if ui.get_lyrics_visible() && seeked.is_some() {
                 ui.invoke_follow_lyrics();
             }
-            sync_timers(ui, sync);
+            sync_timers(ui, sync, delay);
         }
         Event::Playlist(tracks) => {
             if ui.get_playlist_visible() && ui.window().is_visible() {
@@ -901,21 +591,13 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             cover_changed,
         } => {
             if sync.window_hidden.get() {
-                sync.details_cleared.set(true);
                 return;
             }
             if cover_changed {
-                let expanded = now_playing_expanded(ui);
-                let has_real_cover = details.cover.is_some();
-                let max_dim = (!expanded).then_some(COLLAPSED_COVER_DIMENSION);
-                let cover = details
-                    .cover
-                    .map(|cover| cover.into_slint_image(max_dim))
-                    .unwrap_or_else(default_cover);
-                display.set_album_image(cover);
-                sync.compact_cover.set(!expanded && has_real_cover);
-                sync.full_cover.set(expanded && has_real_cover);
-                if expanded && let Some(ambient) = details.ambient {
+                display.set_album_image(
+                    details.cover.map(CoverImage::into_slint_image).unwrap_or_default(),
+                );
+                if let Some(ambient) = details.ambient {
                     display.set_ambient_dark_image(slint::Image::from_rgb8(ambient.dark));
                     display.set_ambient_light_image(slint::Image::from_rgb8(ambient.light));
                     display.set_has_ambient_image(true);
@@ -924,18 +606,19 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
                     display.set_ambient_light_image(slint::Image::default());
                     display.set_has_ambient_image(false);
                 }
-                apply_cover_palette(ui, details.palette);
             }
-            if let Some(lyrics) = lyrics {
+            let delay = if let Some(lyrics) = lyrics {
                 *sync.raw_lyrics.borrow_mut() = lyrics;
-                *sync.prepared_lyrics.borrow_mut() = None;
                 if lyrics_should_project(ui) {
-                    project_lyrics(ui, sync, position.as_secs_f32());
+                    Some(project_lyrics(ui, sync, position.as_secs_f32()))
                 } else {
                     clear_lyrics_projection(ui, sync);
+                    Some(None)
                 }
-            }
-            sync_timers(ui, sync);
+            } else {
+                None
+            };
+            sync_timers(ui, sync, delay);
         }
         Event::Library(dir, key, asc, tracks) => {
             display.set_song_dir(dir.display().to_shared_string());
@@ -958,8 +641,9 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             collections.set_songs(model(tracks));
         }
         Event::Likes(liked) => {
-            ui.global::<CollectionsGlobal>()
-                .set_liked_tracks(slint::ModelRc::new(LikedTracksModel::new(liked)));
+            *sync.liked.borrow_mut() = liked.into_iter().map(|id| id.0).collect();
+            let collections = ui.global::<CollectionsGlobal>();
+            collections.set_likes_revision(collections.get_likes_revision().wrapping_add(1));
         }
         Event::CollectionSaveFailed => ui.invoke_show_collection_save_error(),
         Event::Results(v) => display.set_search_results(model(v)),
@@ -1026,21 +710,7 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             ui.invoke_show_operation_error();
         }
         #[cfg(target_os = "linux")]
-        Event::Raise => {
-            let _ = ui.show();
-            restore_window_details(ui, &sync.controls, sync);
-            set_playlist_projection(
-                ui,
-                &sync.controls,
-                ui.get_playlist_visible() && ui.window().is_visible(),
-            );
-            sync_lyrics_projection(ui, sync, None);
-            sync_visible_progress(ui, sync);
-            if ui.get_lyrics_visible() {
-                ui.invoke_follow_lyrics();
-            }
-            sync_timers(ui, sync);
-        }
+        Event::Raise => show_window(ui, sync),
         #[cfg(target_os = "linux")]
         Event::Quit => {
             let _ = slint::quit_event_loop();
@@ -1152,31 +822,26 @@ mod theme_watcher {
 use theme_watcher::ThemeWatcher;
 
 struct UiSync {
-    #[cfg(target_os = "linux")]
     controls: Controls,
-    clock: RefCell<PositionReader>,
-    progress_timer: Rc<slint::Timer>,
-    lyric_timer: Rc<slint::Timer>,
-    timeline: LyricTimeline,
-    lyric_hint: Cell<LyricHint>,
+    state: RefCell<Arc<PlaybackState>>,
+    progress_timer: slint::Timer,
+    lyric_timer: slint::Timer,
+    timeline: RefCell<Rc<[LineTiming]>>,
     raw_lyrics: RefCell<Arc<[LyricLine]>>,
-    prepared_lyrics: RefCell<Option<PreparedLyrics>>,
+    liked: RefCell<HashSet<slint::SharedString>>,
     lyrics_projected: Cell<bool>,
     window_hidden: Cell<bool>,
-    details_cleared: Cell<bool>,
-    compact_cover: Cell<bool>,
-    full_cover: Cell<bool>,
     #[cfg(not(target_os = "linux"))]
-    theme: Rc<ThemeWatcher>,
+    theme: ThemeWatcher,
 }
 
 impl UiSync {
     fn position_secs(&self) -> f32 {
-        self.clock.borrow().position_now().as_secs_f32()
+        self.state.borrow().position_now().as_secs_f32()
     }
 
     fn duration_secs(&self) -> f32 {
-        self.clock.borrow().duration().as_secs_f32()
+        self.state.borrow().duration.as_secs_f32()
     }
 }
 
@@ -1184,48 +849,47 @@ thread_local! {
     static GUI_SYNC: RefCell<Option<Rc<UiSync>>> = const { RefCell::new(None) };
 }
 
-fn register_callbacks(
-    ui: &MainWindow,
-    controls: &Controls,
-    can_run_hidden: Arc<AtomicBool>,
-    sync: &Rc<UiSync>,
-) {
+fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &Rc<UiSync>) {
+    let controls = &sync.controls;
+    macro_rules! on_cmd {
+        ($target:expr, $method:ident, || $cmd:expr) => {{
+            let tx = controls.clone();
+            $target.$method(move || tx.send($cmd));
+        }};
+        ($target:expr, $method:ident, |$($arg:ident),+| $cmd:expr) => {{
+            let tx = controls.clone();
+            $target.$method(move |$($arg),+| tx.send($cmd));
+        }};
+    }
+
     let collections = ui.global::<CollectionsGlobal>();
-    collections.on_contains_track(|tracks, id| {
-        if let Some(liked) = tracks.as_any().downcast_ref::<LikedTracksModel>() {
-            liked.set.contains(&id)
-        } else {
-            tracks.iter().any(|track| track == id)
-        }
+    let sync_ref = Rc::clone(sync);
+    collections.on_is_liked_track(move |_rev, id| sync_ref.liked.borrow().contains(&id));
+    on_cmd!(collections, on_select_collection, |i| Cmd::SelectCollection(i as usize));
+    on_cmd!(collections, on_create_collection, |name| Cmd::CreateCollection(name.into()));
+    on_cmd!(collections, on_toggle_like, |id| Cmd::ToggleLike(TrackId(id)));
+    on_cmd!(collections, on_add_to_collection, |i, id| Cmd::AddToCollection(
+        i as usize,
+        TrackId(id)
+    ));
+    on_cmd!(collections, on_remove_from_collection, |i, id| {
+        Cmd::RemoveFromCollection(i as usize, TrackId(id))
     });
-    let tx = controls.clone();
-    collections.on_select_collection(move |index| tx.send(Cmd::SelectCollection(index as usize)));
-    let tx = controls.clone();
-    collections.on_create_collection(move |name| tx.send(Cmd::CreateCollection(name.into())));
-    let tx = controls.clone();
-    collections.on_toggle_like(move |id| tx.send(Cmd::ToggleLike(TrackId(id))));
-    let tx = controls.clone();
-    collections.on_add_to_collection(move |index, id| {
-        tx.send(Cmd::AddToCollection(index as usize, TrackId(id)));
+    on_cmd!(collections, on_play_collection_track, |i, id, via_lx| {
+        Cmd::PlayCollectionTrack(i as usize, TrackId(id), via_lx)
     });
-    let tx = controls.clone();
-    collections.on_remove_from_collection(move |index, id| {
-        tx.send(Cmd::RemoveFromCollection(index as usize, TrackId(id)));
-    });
-    let tx = controls.clone();
-    collections.on_play_collection_track(move |index, id, via_lx| {
-        tx.send(Cmd::PlayCollectionTrack(index as usize, TrackId(id), via_lx));
-    });
-    let tx = controls.clone();
-    ui.on_play(move |t| tx.send(Cmd::PlayTrack(TrackId(t.id))));
-    let tx = controls.clone();
-    ui.on_play_playlist_track(move |id| tx.send(Cmd::PlayPlaylistTrack(TrackId(id))));
-    let tx = controls.clone();
-    ui.on_toggle_play(move || tx.send(Cmd::TogglePlayPause));
-    let tx = controls.clone();
-    ui.on_play_next(move || tx.send(Cmd::Next));
-    let tx = controls.clone();
-    ui.on_play_prev(move || tx.send(Cmd::Previous));
+
+    on_cmd!(ui, on_play, |t| Cmd::PlayTrack(TrackId(t.id)));
+    on_cmd!(ui, on_play_playlist_track, |id| Cmd::PlayPlaylistTrack(TrackId(id)));
+    on_cmd!(ui, on_toggle_play, || Cmd::TogglePlayPause);
+    on_cmd!(ui, on_play_next, || Cmd::Next);
+    on_cmd!(ui, on_play_prev, || Cmd::Previous);
+    on_cmd!(ui, on_seek_relative, |secs| Cmd::SeekRelative(i64::from(secs) * 1_000_000));
+    on_cmd!(ui, on_switch_mode, |m| Cmd::SetLoopMode(m.into()));
+    on_cmd!(ui, on_set_shuffle, |s| Cmd::SetShuffle(s));
+    on_cmd!(ui, on_change_volume, |v| Cmd::SetVolume(v));
+    on_cmd!(ui, on_sort_song_list, |k, a| Cmd::Sort(k.into(), a));
+
     let tx = controls.clone();
     let weak = ui.as_weak();
     ui.on_change_progress(move |seconds| {
@@ -1236,16 +900,6 @@ fn register_callbacks(
             }
         }
     });
-    let tx = controls.clone();
-    ui.on_seek_relative(move |seconds| tx.send(Cmd::SeekRelative(i64::from(seconds) * 1_000_000)));
-    let tx = controls.clone();
-    ui.on_switch_mode(move |m| tx.send(Cmd::SetLoopMode(m.into())));
-    let tx = controls.clone();
-    ui.on_set_shuffle(move |s| tx.send(Cmd::SetShuffle(s)));
-    let tx = controls.clone();
-    ui.on_change_volume(move |v| tx.send(Cmd::SetVolume(v)));
-    let tx = controls.clone();
-    ui.on_sort_song_list(move |k, a| tx.send(Cmd::Sort(k.into(), a)));
     let tx = controls.clone();
     let search_timer = Rc::new(slint::Timer::default());
     let pending_query = Rc::new(RefCell::new(String::new()));
@@ -1261,11 +915,10 @@ fn register_callbacks(
         let tx = tx.clone();
         let pending = Rc::clone(&pending_query);
         search_timer.start(slint::TimerMode::SingleShot, SEARCH_DEBOUNCE, move || {
-            let q = pending.borrow().clone();
-            tx.send(Cmd::Search(q));
+            tx.send(Cmd::Search(pending.borrow().clone()));
         });
     });
-    let tx = controls.clone();
+
     #[cfg(target_os = "linux")]
     {
         let lx = ui.global::<OnlineGlobal>();
@@ -1277,10 +930,13 @@ fn register_callbacks(
                 tx.send(Cmd::SearchCatalog(source.into(), q.into(), page as u32));
             }
         });
-        let tx = controls.clone();
-        lx.on_cancel_catalog(move || tx.send(Cmd::CancelCatalog));
-        let tx = controls.clone();
-        lx.on_play_catalog(move |id| tx.send(Cmd::PlayCatalog(crate::library::TrackId(id))));
+        on_cmd!(lx, on_cancel_catalog, || Cmd::CancelCatalog);
+        on_cmd!(lx, on_play_catalog, |id| Cmd::PlayCatalog(TrackId(id)));
+        on_cmd!(lx, on_play_local_source, |id| Cmd::PlayLocalSource(TrackId(id)));
+        on_cmd!(lx, on_select_script, |id| Cmd::SelectScript(id.into()));
+        on_cmd!(lx, on_remove_script, |id| Cmd::RemoveScript(id.into()));
+        on_cmd!(lx, on_enable_script, |enabled| Cmd::EnableScript(enabled));
+        on_cmd!(lx, on_set_quality, |quality| Cmd::SetOnlineQuality(quality.into()));
         let tx = controls.clone();
         let weak = ui.as_weak();
         lx.on_import_script(move || {
@@ -1292,19 +948,9 @@ fn register_callbacks(
                 tx.send(Cmd::ImportScript(path));
             }
         });
-        let tx = controls.clone();
-        lx.on_play_local_source(move |id| {
-            tx.send(Cmd::PlayLocalSource(crate::library::TrackId(id)))
-        });
-        let tx = controls.clone();
-        lx.on_select_script(move |id| tx.send(Cmd::SelectScript(id.into())));
-        let tx = controls.clone();
-        lx.on_remove_script(move |id| tx.send(Cmd::RemoveScript(id.into())));
-        let tx = controls.clone();
-        lx.on_enable_script(move |enabled| tx.send(Cmd::EnableScript(enabled)));
-        let tx = controls.clone();
-        lx.on_set_quality(move |quality| tx.send(Cmd::SetOnlineQuality(quality.into())));
     }
+
+    let tx = controls.clone();
     let weak = ui.as_weak();
     ui.on_select_song_dir(move || {
         let mut dialog = rfd::FileDialog::new();
@@ -1335,10 +981,10 @@ fn register_callbacks(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let theme = Rc::clone(&sync.theme);
+        let sync_ref = Rc::clone(sync);
         ui.on_set_follow_system_theme(move |follow| {
             if follow {
-                theme.check_now();
+                sync_ref.theme.check_now();
             }
         });
     }
@@ -1352,16 +998,18 @@ fn register_callbacks(
     });
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
-    let tx = controls.clone();
     ui.on_lyrics_visibility_changed(move || {
         if let Some(ui) = weak.upgrade() {
-            sync_now_playing_artwork(&ui, &tx, &sync_ref);
-            sync_lyrics_projection(&ui, &sync_ref, None);
+            let pos = sync_ref.position_secs();
+            let mut delay = sync_lyrics_projection(&ui, &sync_ref, Some(pos));
             if ui.get_lyrics_visible() {
-                sync_visible_progress(&ui, &sync_ref);
+                set_progress(&ui.global::<PlaybackGlobal>(), pos);
+                if delay.is_none() {
+                    delay = Some(sync_active_lyric(&ui, &sync_ref, pos));
+                }
                 ui.invoke_follow_lyrics();
             }
-            sync_timers(&ui, &sync_ref);
+            sync_timers(&ui, &sync_ref, delay);
         }
     });
     let weak = ui.as_weak();
@@ -1377,66 +1025,58 @@ fn register_callbacks(
     });
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
-    let tx = controls.clone();
     ui.on_now_playing_visibility_changed(move || {
         if let Some(ui) = weak.upgrade() {
-            sync_now_playing_artwork(&ui, &tx, &sync_ref);
-            sync_lyrics_projection(&ui, &sync_ref, None);
-            sync_timers(&ui, &sync_ref);
-            if !ui.get_now_playing_visible() {
-                slint::Timer::single_shot(Duration::from_millis(80), crate::trim_allocator);
-            }
+            let delay = sync_lyrics_projection(&ui, &sync_ref, None);
+            sync_timers(&ui, &sync_ref, delay);
         }
     });
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
     ui.on_now_playing_sliding_changed(move || {
         if let Some(ui) = weak.upgrade() {
-            if !ui.get_now_playing_sliding() {
-                sync_visible_progress(&ui, &sync_ref);
-            }
-            sync_timers(&ui, &sync_ref);
+            let delay = if !ui.get_now_playing_sliding() {
+                let pos = sync_ref.position_secs();
+                set_progress(&ui.global::<PlaybackGlobal>(), pos);
+                ui.get_lyrics_visible().then(|| sync_active_lyric(&ui, &sync_ref, pos))
+            } else {
+                Some(None)
+            };
+            sync_timers(&ui, &sync_ref, delay);
         }
     });
     let sync_ref = Rc::clone(sync);
     ui.on_prev_lyric_time(move || {
-        let p = sync_ref.position_secs();
-        prev_lyric_target(&sync_ref.timeline.borrow(), p)
+        prev_lyric_target(&sync_ref.timeline.borrow(), sync_ref.position_secs())
     });
     let sync_ref = Rc::clone(sync);
     ui.on_next_lyric_time(move || {
-        let p = sync_ref.position_secs();
-        next_lyric_target(&sync_ref.timeline.borrow(), p)
+        next_lyric_target(&sync_ref.timeline.borrow(), sync_ref.position_secs())
     });
     ui.on_quit(|| {
         let _ = slint::quit_event_loop();
     });
     let sync_ref = Rc::clone(sync);
     let weak = ui.as_weak();
-    let tx = controls.clone();
     ui.window().on_close_requested(move || {
         sync_ref.progress_timer.stop();
         sync_ref.lyric_timer.stop();
         #[cfg(not(target_os = "linux"))]
         sync_ref.theme.set_visible(false);
-        if let Some(ui) = weak.upgrade() {
-            set_playlist_projection(&ui, &tx, false);
-            clear_lyrics_projection(&ui, &sync_ref);
+        let ui = weak.upgrade();
+        if let Some(ui) = &ui {
+            set_playlist_projection(ui, &sync_ref.controls, false);
+            clear_lyrics_projection(ui, &sync_ref);
         }
         if !can_run_hidden.load(Ordering::Acquire) {
             let _ = slint::quit_event_loop();
-        } else {
-            if let Some(ui) = weak.upgrade() {
-                clear_hidden_details(&ui, &tx, &sync_ref);
-            }
-            slint::Timer::single_shot(Duration::from_millis(150), crate::trim_allocator);
+        } else if let Some(ui) = &ui {
+            clear_hidden_details(ui, &sync_ref);
         }
         slint::CloseRequestResponse::HideWindow
     });
 
-    // pure callback to format duration string
     ui.on_format_duration(|dura| format_clock(dura.max(0.0) as u64, false));
-
     ui.on_open_url_in_browser(|url| {
         if let Err(err) = open::that(&url) {
             log::warn!("Could not open browser: {}", err.kind());
@@ -1444,39 +1084,26 @@ fn register_callbacks(
     });
 }
 
-fn register_tray(ui: &MainWindow, tray: &AppTray, controls: &Controls, sync: &Rc<UiSync>) {
+fn register_tray(ui: &MainWindow, tray: &AppTray, sync: &Rc<UiSync>) {
+    let controls = &sync.controls;
+    macro_rules! on_cmd {
+        ($method:ident, $cmd:expr) => {{
+            let tx = controls.clone();
+            tray.$method(move || tx.send($cmd));
+        }};
+    }
+
     let weak = ui.as_weak();
-    let tx = controls.clone();
     let sync_ref = Rc::clone(sync);
     tray.on_show_window(move || {
         if let Some(ui) = weak.upgrade() {
-            #[cfg(not(target_os = "linux"))]
-            ui.window().set_minimized(false);
-            let _ = ui.show();
-            restore_window_details(&ui, &tx, &sync_ref);
-            set_playlist_projection(
-                &ui,
-                &tx,
-                ui.get_playlist_visible() && ui.window().is_visible(),
-            );
-            #[cfg(not(target_os = "linux"))]
-            sync_ref.theme.set_visible(true);
-            sync_lyrics_projection(&ui, &sync_ref, None);
-            sync_visible_progress(&ui, &sync_ref);
-            if ui.get_lyrics_visible() {
-                ui.invoke_follow_lyrics();
-            }
-            sync_timers(&ui, &sync_ref);
+            show_window(&ui, &sync_ref);
         }
     });
-    let tx = controls.clone();
-    tray.on_toggle_play(move || tx.send(Cmd::TogglePlayPause));
-    let tx = controls.clone();
-    tray.on_stop(move || tx.send(Cmd::Stop));
-    let tx = controls.clone();
-    tray.on_next(move || tx.send(Cmd::Next));
-    let tx = controls.clone();
-    tray.on_previous(move || tx.send(Cmd::Previous));
+    on_cmd!(on_toggle_play, Cmd::TogglePlayPause);
+    on_cmd!(on_stop, Cmd::Stop);
+    on_cmd!(on_next, Cmd::Next);
+    on_cmd!(on_previous, Cmd::Previous);
     let tx = controls.clone();
     let weak = ui.as_weak();
     tray.on_rescan_songs(move || {
@@ -1555,30 +1182,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (controls, rx) = Controls::channel();
     let shared = SharedState::default();
     let can_run_hidden = Arc::new(AtomicBool::new(tray.is_some()));
-    #[cfg(not(target_os = "linux"))]
-    let theme = Rc::new(ThemeWatcher::start(ui.as_weak(), cfg.follow_system_theme));
     let sync = Rc::new(UiSync {
-        #[cfg(target_os = "linux")]
         controls: controls.clone(),
-        clock: RefCell::new(PositionReader::default()),
-        progress_timer: Rc::new(slint::Timer::default()),
-        lyric_timer: Rc::new(slint::Timer::default()),
+        state: RefCell::new(Arc::new(PlaybackState::default())),
+        progress_timer: slint::Timer::default(),
+        lyric_timer: slint::Timer::default(),
         timeline: RefCell::new(Rc::from([])),
-        lyric_hint: Cell::new(LyricHint::default()),
         raw_lyrics: RefCell::new(Arc::from([])),
-        prepared_lyrics: RefCell::new(None),
+        liked: RefCell::new(HashSet::new()),
         lyrics_projected: Cell::new(false),
         window_hidden: Cell::new(false),
-        details_cleared: Cell::new(false),
-        compact_cover: Cell::new(false),
-        full_cover: Cell::new(false),
         #[cfg(not(target_os = "linux"))]
-        theme: Rc::clone(&theme),
+        theme: ThemeWatcher::start(ui.as_weak(), cfg.follow_system_theme),
     });
     GUI_SYNC.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&sync)));
-    register_callbacks(&ui, &controls, can_run_hidden.clone(), &sync);
+    register_callbacks(&ui, can_run_hidden.clone(), &sync);
     if let Some(tray) = &tray {
-        register_tray(&ui, tray, &controls, &sync);
+        register_tray(&ui, tray, &sync);
     }
     #[cfg(target_os = "linux")]
     let (desktop, service) =
@@ -1587,8 +1207,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut scroll_y = Some(cfg.gallery_viewport_y);
     let worker = player::start(cfg, shared, rx, move |event| {
         #[cfg(target_os = "linux")]
-        if let Event::State(s, seeked) = &event {
-            let _ = desktop.send((Arc::clone(s), *seeked));
+        if let Event::State(_, seeked) = &event {
+            let _ = desktop.send(*seeked);
         }
         let restore = if matches!(event, Event::Collections(..)) {
             scroll_y.take()
@@ -1623,7 +1243,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     sync.progress_timer.stop();
     sync.lyric_timer.stop();
     #[cfg(not(target_os = "linux"))]
-    theme.stop();
+    sync.theme.stop();
     GUI_SYNC.with(|cell| cell.borrow_mut().take());
     cfg.lang = display.get_lang().into();
     cfg.light_ui = display.get_light_ui();
@@ -1634,12 +1254,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     cfg.gallery_viewport_y = display.get_gallery_viewport_y();
     #[cfg(target_os = "linux")]
     {
-        let lx = ui.global::<OnlineGlobal>();
-        let quality: String = lx.get_quality().into();
-        if crate::online::is_quality(&quality) {
-            cfg.online_quality = quality;
-        }
-        let source: String = lx.get_search_source().into();
+        let source: String = ui.global::<OnlineGlobal>().get_search_source().into();
         if crate::online::is_search_source(&source) {
             cfg.online_search_source = source;
         }
@@ -1655,9 +1270,8 @@ mod tests {
 
     use super::{
         KARAOKE_MAX_TICK_MS, KARAOKE_MIN_TICK_MS, KaraokeText, LYRIC_MAX_WAIT_MS,
-        LYRIC_MIN_WAIT_MS, LineTiming, LyricCursor, LyricHint, WORD_PROGRESS_MAX_STEPS, WordSpan,
-        find_active_lyric, min_progress_step, next_lyric_delay, next_lyric_target,
-        prev_lyric_target, resolve_lyric_cursor, resolve_lyric_step,
+        LYRIC_MIN_WAIT_MS, LineTiming, LyricCursor, WORD_PROGRESS_MAX_STEPS, WordSpan,
+        next_lyric_target, prev_lyric_target, resolve_lyric_step,
     };
 
     fn plain_line(start: f32, end: f32) -> LineTiming {
@@ -1689,6 +1303,14 @@ mod tests {
         }
     }
 
+    fn cursor(line_index: i32, word_index: i32, word_progress: f32) -> LyricCursor {
+        LyricCursor {
+            line_index,
+            word_index,
+            word_progress,
+        }
+    }
+
     #[test]
     fn find_active_lyric_handles_boundaries_gaps_and_bilingual_duplicates() {
         let timeline = vec![
@@ -1697,14 +1319,13 @@ mod tests {
             plain_line(3.0, 5.0),
             plain_line(8.0, 108.0),
         ];
-        assert_eq!(find_active_lyric(&[], 1.0), -1);
-        assert_eq!(find_active_lyric(&timeline, 0.5), -1);
-        assert_eq!(find_active_lyric(&timeline, 1.0), 1);
-        assert_eq!(find_active_lyric(&timeline, 2.5), 1);
-        assert_eq!(find_active_lyric(&timeline, 3.0), 2);
-        assert_eq!(find_active_lyric(&timeline, 6.0), -1);
-        assert_eq!(find_active_lyric(&timeline, 8.0), 3);
-        assert_eq!(find_active_lyric(&timeline, 108.0), -1);
+        let active = |lines: &[LineTiming], pos| resolve_lyric_step(lines, pos).0.line_index;
+        assert_eq!(active(&[], 1.0), -1);
+        for (pos, expected) in
+            [(0.5, -1), (1.0, 1), (2.5, 1), (3.0, 2), (6.0, -1), (8.0, 3), (108.0, -1)]
+        {
+            assert_eq!(active(&timeline, pos), expected);
+        }
 
         assert_eq!(prev_lyric_target(&timeline, 0.5), 0.0);
         assert_eq!(prev_lyric_target(&timeline, 3.2), 1.0);
@@ -1720,127 +1341,29 @@ mod tests {
             plain_line(1.0, 4.0),
             timed_line(5.0, 12.0, &[(5.2, 5.6), (5.8, 6.2), (6.4, 8.8)]),
         ];
+        let step = |pos| resolve_lyric_step(&timeline, pos);
 
-        // Intro before first line sleeps until 1.0s (capped to LYRIC_MAX_WAIT_MS).
-        let intro = resolve_lyric_cursor(&timeline, 0.5);
-        assert_eq!(
-            intro,
-            LyricCursor {
-                line_index: -1,
-                word_index: -1,
-                word_progress: 0.0,
-                sweeping: false
-            }
-        );
-        assert_eq!(next_lyric_delay(&timeline, 0.5, intro), Some(Duration::from_millis(500)));
+        assert_eq!(step(0.5), (cursor(-1, -1, 0.0), Some(Duration::from_millis(500))));
+        assert_eq!(step(1.2), (cursor(0, -1, 0.0), Some(Duration::from_millis(LYRIC_MAX_WAIT_MS))));
+        assert_eq!(step(3.7).1, Some(Duration::from_millis(300)));
+        assert_eq!(step(5.0), (cursor(1, -1, 0.0), Some(Duration::from_millis(200))));
 
-        // Plain LRC line never enters karaoke sweep mode.
-        let plain = resolve_lyric_cursor(&timeline, 1.2);
-        assert_eq!(
-            plain,
-            LyricCursor {
-                line_index: 0,
-                word_index: -1,
-                word_progress: 0.0,
-                sweeping: false
-            }
-        );
-        assert_eq!(
-            next_lyric_delay(&timeline, 1.2, plain),
-            Some(Duration::from_millis(LYRIC_MAX_WAIT_MS))
-        );
-        assert_eq!(next_lyric_delay(&timeline, 3.7, plain), Some(Duration::from_millis(300)));
-
-        // Timed line before first word sleeps until first word starts at 5.2s.
-        let pre_word = resolve_lyric_cursor(&timeline, 5.0);
-        assert_eq!(
-            pre_word,
-            LyricCursor {
-                line_index: 1,
-                word_index: -1,
-                word_progress: 0.0,
-                sweeping: false
-            }
-        );
-        assert_eq!(next_lyric_delay(&timeline, 5.0, pre_word), Some(Duration::from_millis(200)));
-
-        // Short 400ms word at 5.4s (k = 12) clamps step delay to KARAOKE_MIN_TICK_MS.
-        let mid_word = resolve_lyric_cursor(&timeline, 5.4);
-        assert_eq!(mid_word.line_index, 1);
-        assert_eq!(mid_word.word_index, 0);
+        // Short 400ms word clamps to KARAOKE_MIN_TICK_MS; near word end wakes at word end.
+        let (mid_word, mid_delay) = step(5.4);
+        assert_eq!((mid_word.line_index, mid_word.word_index), (1, 0));
         assert!((mid_word.word_progress - 0.5).abs() < 1e-4);
-        assert!(mid_word.sweeping);
-        assert_eq!(
-            next_lyric_delay(&timeline, 5.4, mid_word),
-            Some(Duration::from_millis(KARAOKE_MIN_TICK_MS))
-        );
+        assert_eq!(mid_delay, Some(Duration::from_millis(KARAOKE_MIN_TICK_MS)));
+        assert_eq!(step(5.59).1, Some(Duration::from_millis(10.max(LYRIC_MIN_WAIT_MS))));
 
-        // Near the end of a word (5.59s -> 5.60s), wakes right at word end (clamped to LYRIC_MIN_WAIT_MS).
-        let end_word = resolve_lyric_cursor(&timeline, 5.59);
-        assert_eq!(
-            next_lyric_delay(&timeline, 5.59, end_word),
-            Some(Duration::from_millis(10.max(LYRIC_MIN_WAIT_MS)))
-        );
-
-        // Sustained 2.4s word (6.4..8.8, 100ms/step): at 6.46s (k = 1, next threshold 1.5 -> 6.55s) sleeps ~90ms!
-        let sustained = resolve_lyric_cursor(&timeline, 6.46);
-        assert!(sustained.sweeping);
-        let sustained_delay = next_lyric_delay(&timeline, 6.46, sustained).unwrap();
+        // Sustained 2.4s word adapts delay between min and max tick; gaps and post-sweep sleep.
+        let (_, sustained_delay) = step(6.46);
         assert!(
-            sustained_delay >= Duration::from_millis(85)
-                && sustained_delay <= Duration::from_millis(KARAOKE_MAX_TICK_MS)
+            (Duration::from_millis(85)..=Duration::from_millis(KARAOKE_MAX_TICK_MS))
+                .contains(&sustained_delay.unwrap())
         );
-
-        // Gap between words stops sweeping and sleeps until the next word at 5.8s.
-        let between_words = resolve_lyric_cursor(&timeline, 5.65);
-        assert_eq!(
-            between_words,
-            LyricCursor {
-                line_index: 1,
-                word_index: 0,
-                word_progress: 1.0,
-                sweeping: false
-            }
-        );
-        assert_eq!(
-            next_lyric_delay(&timeline, 5.65, between_words),
-            Some(Duration::from_millis(150))
-        );
-
-        // After the last word finishes sweeping, marks all words sung and sleeps until line end.
-        let post_sweep = resolve_lyric_cursor(&timeline, 9.5);
-        assert_eq!(
-            post_sweep,
-            LyricCursor {
-                line_index: 1,
-                word_index: 3,
-                word_progress: 1.0,
-                sweeping: false
-            }
-        );
-        assert_eq!(
-            next_lyric_delay(&timeline, 9.5, post_sweep),
-            Some(Duration::from_millis(LYRIC_MAX_WAIT_MS))
-        );
-
-        // Past the final line end: no timer needed.
-        let past_end = resolve_lyric_cursor(&timeline, 12.5);
-        assert_eq!(next_lyric_delay(&timeline, 12.5, past_end), None);
-
-        // Hinted sequential playback and backward seek match cold binary search identically.
-        let mut hint = LyricHint::default();
-        for step in 0..=130 {
-            let pos = step as f32 * 0.1;
-            let (hinted_cur, hinted_delay, next_hint) = resolve_lyric_step(&timeline, pos, hint);
-            let (cold_cur, cold_delay, _) =
-                resolve_lyric_step(&timeline, pos, LyricHint::default());
-            assert_eq!((hinted_cur, hinted_delay), (cold_cur, cold_delay));
-            hint = next_hint;
-        }
-        let (seek_back_cur, seek_back_delay, _) = resolve_lyric_step(&timeline, 1.5, hint);
-        let (cold_back_cur, cold_back_delay, _) =
-            resolve_lyric_step(&timeline, 1.5, LyricHint::default());
-        assert_eq!((seek_back_cur, seek_back_delay), (cold_back_cur, cold_back_delay));
+        assert_eq!(step(5.65), (cursor(1, 0, 1.0), Some(Duration::from_millis(150))));
+        assert_eq!(step(9.5), (cursor(1, 3, 1.0), Some(Duration::from_millis(LYRIC_MAX_WAIT_MS))));
+        assert_eq!(step(12.5).1, None);
     }
 
     #[test]
@@ -1880,13 +1403,5 @@ mod tests {
             assert_eq!((row.text.as_str(), row.space_after), (word.text, word.space_after));
         }
         assert!(kt.row_data(words.len()).is_none());
-    }
-
-    #[test]
-    fn min_progress_step_scales_with_duration_and_bar_width() {
-        assert!((min_progress_step(240.0, true) - (240.0 / 324.0)).abs() < 1e-4);
-        assert!((min_progress_step(240.0, false) - (240.0 / 520.0)).abs() < 1e-4);
-        assert!((min_progress_step(30.0, true) - 0.2).abs() < 1e-4);
-        assert!((min_progress_step(600.0, true) - 1.0).abs() < 1e-4);
     }
 }

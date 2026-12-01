@@ -48,37 +48,45 @@ async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Option<V
 static API_CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
 static LX_CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
 
-pub(super) fn api_client() -> Option<reqwest::Client> {
-    let mut slot = API_CLIENT.lock().unwrap();
-    if let Some(client) = slot.as_ref() {
+fn cached_client(
+    slot: &Mutex<Option<reqwest::Client>>,
+    label: &str,
+    build: impl FnOnce() -> reqwest::Result<reqwest::Client>,
+) -> Option<reqwest::Client> {
+    let mut guard = slot.lock().unwrap();
+    if let Some(client) = guard.as_ref() {
         return Some(client.clone());
     }
-    let built = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| log::warn!("Could not build online HTTP client: {e}"))
-        .ok()?;
-    *slot = Some(built.clone());
+    let built = build().map_err(|e| log::warn!("Could not build {label} HTTP client: {e}")).ok()?;
+    *guard = Some(built.clone());
     Some(built)
 }
 
+pub(super) fn api_client() -> Option<reqwest::Client> {
+    cached_client(&API_CLIENT, "online", || {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .build()
+    })
+}
+
 fn lx_client() -> Option<reqwest::Client> {
-    let mut slot = LX_CLIENT.lock().unwrap();
-    if let Some(client) = slot.as_ref() {
-        return Some(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| log::warn!("Could not build LX HTTP client: {e}"))
-        .ok()?;
-    *slot = Some(built.clone());
-    Some(built)
+    cached_client(&LX_CLIENT, "LX", || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .build()
+    })
+}
+
+pub(super) fn http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then_some(trimmed)
 }
 
 pub(crate) fn drop_idle_clients() {
@@ -244,24 +252,6 @@ impl OnlineTrackFields {
             duration: Duration::from_secs(duration),
         })
     }
-
-    fn allocated_bytes(&self) -> usize {
-        let str_heap = |s: &slint::SharedString| {
-            if s.len() > 23 {
-                s.len()
-            } else {
-                0
-            }
-        };
-        std::mem::size_of::<Self>()
-            + str_heap(&self.source)
-            + self.id.0.len()
-            + str_heap(&self.title)
-            + str_heap(&self.artist)
-            + str_heap(&self.album)
-            + std::mem::size_of_val(&*self.qualities)
-            + self.qualities.iter().map(str_heap).sum::<usize>()
-    }
 }
 
 impl From<SavedOnlineTrack> for OnlineTrack {
@@ -284,12 +274,6 @@ impl From<SavedOnlineTrack> for OnlineTrack {
 }
 
 impl OnlineTrack {
-    pub(crate) fn metadata_bytes(&self) -> usize {
-        self.music_info.len()
-            + self.quality.capacity()
-            + self.fields.as_deref().map_or(0, OnlineTrackFields::allocated_bytes)
-    }
-
     pub(crate) fn from_info(mut info: Value) -> Result<Self> {
         let source = info["source"].as_str().unwrap_or("");
         if !matches!(source, "kw" | "kg" | "tx" | "wy" | "mg") {
@@ -346,19 +330,7 @@ impl OnlineTrack {
     }
 
     pub(super) fn info(&self) -> Value {
-        let mut info: Value = serde_json::from_str(&self.music_info).unwrap_or(Value::Null);
-        if info.is_object() && info.get("_types").is_none() {
-            let mut by_quality = serde_json::Map::new();
-            if let Some(arr) = info["types"].as_array() {
-                for entry in arr {
-                    if let Some(ty) = entry["type"].as_str() {
-                        by_quality.insert(ty.into(), entry.clone());
-                    }
-                }
-            }
-            info["_types"] = Value::Object(by_quality);
-        }
-        info
+        serde_json::from_str(&self.music_info).unwrap_or(Value::Null)
     }
 
     pub fn available_qualities<'a>(
@@ -381,7 +353,16 @@ impl OnlineTrack {
     }
 
     pub fn action(&self) -> Value {
-        let info = self.info();
+        let mut info = self.info();
+        if info.is_object() && info.get("_types").is_none() {
+            let by_quality = info["types"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| Some((entry["type"].as_str()?.to_owned(), entry.clone())))
+                .collect();
+            info["_types"] = Value::Object(by_quality);
+        }
         json!({"source":info["source"],"action":"musicUrl","info":{"type":&self.quality,"musicInfo":info}})
     }
 }
@@ -476,12 +457,10 @@ impl Script {
 
     async fn initialize(raw: String, alert: lx_probe::AlertHandler) -> Result<lx_probe::Session> {
         let client = lx_client().ok_or((OnlineIssue::Initialization, String::new()))?;
-        lx_probe::Session::initialize_with_client(raw, "--lx-worker", client, alert).await.map_err(
-            |e| {
-                log::warn!("LX source initialization failed: {}", sanitize_log(&format!("{e:#}")));
-                (OnlineIssue::Initialization, String::new())
-            },
-        )
+        lx_probe::Session::initialize(raw, "--lx-worker", client, alert).await.map_err(|e| {
+            log::warn!("LX source initialization failed: {}", sanitize_log(&format!("{e:#}")));
+            (OnlineIssue::Initialization, String::new())
+        })
     }
 
     pub fn path(&self) -> Result<PathBuf> {

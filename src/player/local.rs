@@ -28,7 +28,10 @@ mod tests {
         tracks.sort_by(|a, b| a.title.cmp(&b.title));
         assert_eq!(tracks.len(), 2);
 
-        for (track, title) in tracks.iter().zip(["AAC-LC", "ALAC"]) {
+        for (track, title, codec, expected_bits) in [
+            (&tracks[0], "AAC-LC", metadata::AudioCodec::Aac, None),
+            (&tracks[1], "ALAC", metadata::AudioCodec::Alac, Some(16)),
+        ] {
             assert_eq!(track.title, title);
             assert_eq!(track.artist, "Fixture artist");
             assert_eq!(track.album, "Fixture album");
@@ -39,6 +42,11 @@ mod tests {
             let details = metadata::read_details(path);
             assert_eq!(details.cover.unwrap().dimensions(), (2, 3));
             assert_eq!(details.lyrics[0].text, "Embedded line");
+            let quality = details.audio_quality.unwrap();
+            assert_eq!(
+                (quality.codec, quality.sample_rate, quality.bit_depth),
+                (Some(codec), Some(16_000), expected_bits)
+            );
 
             let mut source = decode(path).unwrap();
             assert!(source.by_ref().take(4_000).any(|sample| sample.abs() > 0.01));

@@ -1,10 +1,10 @@
 import { OnlineGlobal } from "online.slint";
-import { OnlineIssue } from "types.slint";
 import { CollectionsGlobal, TrackActions } from "collections.slint";
+import { DisplayGlobal } from "state.slint";
 import { Theme } from "theme.slint";
 import { Button, LineEdit, ListView } from "std-widgets.slint";
 import { LocalSongMenu, SongDetails } from "song_list.slint";
-import { SongInfo } from "types.slint";
+import { OnlineIssue, SongInfo } from "types.slint";
 
 component SearchResultRow inherits Rectangle {
     in property <SongInfo> info;
@@ -48,12 +48,10 @@ component SearchResultRow inherits Rectangle {
             Rectangle {
                 horizontal-stretch: 1;
                 HorizontalLayout {
-                    x: 0px;
-                    width: 100%;
-                    height: 100%;
                     spacing: 16px;
                     Text {
-                        width: (parent.width - 16px) * 0.58;
+                        min-width: 0px;
+                        horizontal-stretch: 58;
                         text: root.info.song-name;
                         color: root.text-color;
                         font-weight: root.playing ? 600 : 400;
@@ -61,6 +59,8 @@ component SearchResultRow inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
+                        min-width: 0px;
+                        horizontal-stretch: 42;
                         text: root.info.singer;
                         color: root.text-color;
                         vertical-alignment: center;
@@ -70,7 +70,6 @@ component SearchResultRow inherits Rectangle {
                 Tooltip {
                     SongDetails {
                         info: root.info;
-                        artist: root.info.singer;
                     }
                 }
             }
@@ -114,15 +113,11 @@ component SearchResultRow inherits Rectangle {
 }
 
 export component SearchPanel inherits Rectangle {
-    in-out property <string> search-query;
-    in property <[SongInfo]> search-results;
-    in property <[SongInfo]> library-songs;
-    in property <SongInfo> current-song;
     private property <bool> catalog: OnlineGlobal.catalog-page > 0
-        && OnlineGlobal.catalog-query == root.search-query
+        && OnlineGlobal.catalog-query == DisplayGlobal.search_query
         && OnlineGlobal.catalog-source == OnlineGlobal.search-source;
     private property <bool> can-search-online: OnlineGlobal.available
-        && !OnlineGlobal.is-blank(root.search-query) && !(root.catalog && OnlineGlobal.catalog-busy);
+        && !OnlineGlobal.is-blank(DisplayGlobal.search_query) && !(root.catalog && OnlineGlobal.catalog-busy);
     callback search(string);
     callback play-song(SongInfo);
 
@@ -130,21 +125,14 @@ export component SearchPanel inherits Rectangle {
 
     function search-online() {
         if root.can-search-online {
-            OnlineGlobal.search-catalog(OnlineGlobal.search-source, root.search-query, 1);
+            OnlineGlobal.search-catalog(OnlineGlobal.search-source, DisplayGlobal.search_query, 1);
         }
     }
 
-    // Intercept global shortcuts when the search input has focus,
-    // so they don't bubble up to the parent FocusScope and trigger actions.
-    // Space/arrows are naturally consumed by LineEdit; only F1-F4 need blocking.
-    // Must use key-released (not KeyBinding) to conditionally intercept only
-    // when search-input has focus, so shortcuts reach the parent otherwise.
+    // Intercept F1-F4 shortcuts on key-pressed while the search input has focus,
+    // before they reach MainWindow's KeyBinding handlers.
     key-handler := FocusScope {
-        width: 100%;
-        height: 100%;
-        forward-focus: search-input;
-
-        key-released(event) => {
+        key-pressed(event) => {
             if !search-input.has-focus {
                 return reject;
             }
@@ -158,19 +146,14 @@ export component SearchPanel inherits Rectangle {
         }
 
         VerticalLayout {
-            width: 100%;
-            height: 100%;
             spacing: 0px;
 
             // Search bar
             Rectangle {
                 height: 40px;
-                width: 100%;
                 background: Theme.surface;
 
                 HorizontalLayout {
-                    width: 100%;
-                    height: 100%;
                     spacing: 8px;
                     padding-left: 12px;
                     padding-right: 48px;
@@ -181,7 +164,7 @@ export component SearchPanel inherits Rectangle {
                         horizontal-stretch: 1;
                         height: 100%;
                         placeholder-text: @tr("Search songs…");
-                        text <=> root.search-query;
+                        text <=> DisplayGlobal.search_query;
                         font-size: 13px;
 
                         edited => {
@@ -224,7 +207,7 @@ export component SearchPanel inherits Rectangle {
                 if OnlineGlobal.catalog-failed || OnlineGlobal.catalog-partial-failure: Button {
                     text: @tr("Retry");
                     clicked => {
-                        OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, root.search-query, OnlineGlobal.catalog-page);
+                        OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, DisplayGlobal.search_query, OnlineGlobal.catalog-page);
                     }
                 }
                 if !OnlineGlobal.enabled && OnlineGlobal.catalog-rows.length > 0: Text {
@@ -238,7 +221,7 @@ export component SearchPanel inherits Rectangle {
                     for song[index] in OnlineGlobal.catalog-rows: SearchResultRow {
                         info: song;
                         number: index + 1;
-                        playing: song.id == root.current-song.id;
+                        playing: song.id == DisplayGlobal.current_song.id;
                         play-on-click: true;
                         play => { OnlineGlobal.play-catalog(song.id); }
                     }
@@ -249,7 +232,7 @@ export component SearchPanel inherits Rectangle {
                         text: @tr("Previous page");
                         enabled: !OnlineGlobal.catalog-busy && OnlineGlobal.catalog-page > 1;
                         clicked => {
-                            OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, root.search-query, OnlineGlobal.catalog-page - 1);
+                            OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, DisplayGlobal.search_query, OnlineGlobal.catalog-page - 1);
                         }
                     }
                     Text {
@@ -263,24 +246,23 @@ export component SearchPanel inherits Rectangle {
                         text: @tr("Next page");
                         enabled: !OnlineGlobal.catalog-busy && OnlineGlobal.catalog-next;
                         clicked => {
-                            OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, root.search-query, OnlineGlobal.catalog-page + 1);
+                            OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, DisplayGlobal.search_query, OnlineGlobal.catalog-page + 1);
                         }
                     }
                 }
             }
 
             // Results count label
-            if !root.catalog && root.search-query != "": Rectangle {
+            if !root.catalog && DisplayGlobal.search_query != "": Rectangle {
                 height: 26px;
-                width: 100%;
                 background: Theme.surface;
 
                 Text {
                     x: 12px;
                     y: (parent.height - self.height) / 2;
-                    text: root.search-results.length == 0
+                    text: DisplayGlobal.search_results.length == 0
                         ? @tr("No results found")
-                        : @tr("{} result(s) found", root.search-results.length);
+                        : @tr("{} result(s) found", DisplayGlobal.search_results.length);
                     color: Theme.text-tertiary;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -288,19 +270,19 @@ export component SearchPanel inherits Rectangle {
             }
 
             // Results list
-            if !root.catalog && (root.search-query != "" || root.library-songs.length > 0): ListView {
+            if !root.catalog && (DisplayGlobal.search_query != "" || DisplayGlobal.library_songs.length > 0): ListView {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
 
-                for item[index] in root.search-query == "" ? root.library-songs : root.search-results: SearchResultRow {
+                for item[index] in DisplayGlobal.search_query == "" ? DisplayGlobal.library_songs : DisplayGlobal.search_results: SearchResultRow {
                     info: item;
                     number: index + 1;
-                    playing: item.id == root.current-song.id;
+                    playing: item.id == DisplayGlobal.current_song.id;
                     play => { root.play-song(item); }
                 }
             }
 
-            if root.search-query == "" && root.library-songs.length == 0: Text {
+            if DisplayGlobal.search_query == "" && DisplayGlobal.library_songs.length == 0: Text {
                 text: @tr("No local songs found.");
                 color: Theme.text-secondary;
                 horizontal-alignment: center;
