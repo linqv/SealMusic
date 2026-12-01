@@ -39,10 +39,8 @@ pub fn is_search_source(source: &str) -> bool {
     matches!(source, "kw" | "kg" | "tx" | "wy" | "mg" | "all")
 }
 
+/// `page` is 1-based; the caller rejects page 0.
 pub async fn search(source: &str, query: &str, page: u32) -> Result<SearchPage, ()> {
-    if page == 0 {
-        return Err(());
-    }
     if source == "all" {
         let (kw, kg, tx, wy, mg) = tokio::join!(
             search_platform("kw", query, page),
@@ -89,45 +87,33 @@ fn merge_platform_pages(pages: [Result<SearchPage, ()>; 5]) -> Result<SearchPage
 
 async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchPage, ()> {
     let client = super::api_client().ok_or(())?;
-    let timeout = Duration::from_secs(15);
-    let response = match source {
+    let request = match source {
         "kw" => {
             let index = (page - 1).to_string();
-            client
-                .get(KW_SEARCH_URL)
-                .timeout(timeout)
-                .query(&[("all", query), ("pn", index.as_str()), ("rn", &PAGE_SIZE.to_string())])
-                .send()
-                .await
+            client.get(KW_SEARCH_URL).query(&[
+                ("all", query),
+                ("pn", index.as_str()),
+                ("rn", &PAGE_SIZE.to_string()),
+            ])
         }
-        "kg" => {
-            client
-                .get(KG_SEARCH_URL)
-                .timeout(timeout)
-                .query(&[
-                    ("platform", "AndroidFilter"),
-                    ("iscorrection", "1"),
-                    ("keyword", query),
-                    ("hifiquality", "0"),
-                    ("pagesize", &PAGE_SIZE.to_string()),
-                    ("PrivilegeFilter", "0"),
-                    ("page", &page.to_string()),
-                ])
-                .send()
-                .await
-        }
+        "kg" => client.get(KG_SEARCH_URL).query(&[
+            ("platform", "AndroidFilter"),
+            ("iscorrection", "1"),
+            ("keyword", query),
+            ("hifiquality", "0"),
+            ("pagesize", &PAGE_SIZE.to_string()),
+            ("PrivilegeFilter", "0"),
+            ("page", &page.to_string()),
+        ]),
         "tx" => {
             let body = tx_request_body(query, page, &tx_search_id());
             let sign = zzc_sign(&body);
             client
                 .post(TX_SEARCH_URL)
-                .timeout(timeout)
                 .query(&[("sign", sign.as_str())])
                 .header("User-Agent", "QQMusic 14090508(android 12)")
                 .header("Content-Type", "application/json")
                 .body(body)
-                .send()
-                .await
         }
         "wy" => {
             let params = wy_eapi(
@@ -144,13 +130,10 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
             );
             client
                 .post(WY_EAPI_URL)
-                .timeout(timeout)
                 .header("User-Agent", DESKTOP_UA)
                 .header("origin", "https://music.163.com")
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .body(format!("params={params}"))
-                .send()
-                .await
         }
         "mg" => {
             let time = SystemTime::now()
@@ -158,10 +141,9 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
                 .unwrap_or_default()
                 .as_millis()
                 .to_string();
-            let (device_id, sign) = mg_sign(&time, query);
+            let sign = mg_sign(&time, query);
             client
                 .get(MG_SEARCH_URL)
-                .timeout(timeout)
                 .query(&[
                     ("isCorrect", "0"),
                     ("isCopyright", "1"),
@@ -176,7 +158,7 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
                     ("sid", "USS"),
                 ])
                 .header("uiVersion", "A_music_3.6.1")
-                .header("deviceId", device_id)
+                .header("deviceId", MG_DEVICE_ID)
                 .header("timestamp", &time)
                 .header("sign", &sign)
                 .header("channel", "0146921")
@@ -184,14 +166,17 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
                     "User-Agent",
                     "Mozilla/5.0 (Linux; U; Android 11.0.0; zh-cn; MI 11 Build/OPR1.170623.032) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30",
                 )
-                .send()
-                .await
         }
         _ => return Err(()),
     };
-    let response = response.and_then(Response::error_for_status).map_err(|err| {
-        log::warn!("Catalog search request failed ({source}): {}", err.without_url());
-    })?;
+    let response = request
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .and_then(Response::error_for_status)
+        .map_err(|err| {
+            log::warn!("Catalog search request failed ({source}): {}", err.without_url());
+        })?;
     let bytes = read_bounded(response, API_BODY_LIMIT).await.ok_or(())?;
     let body = serde_json::from_slice(&bytes).map_err(|_| ())?;
     parse_source_page(source, body, page)
@@ -231,14 +216,12 @@ fn format_singer(singers: &Value) -> String {
     }
 }
 
-fn format_interval(secs: u64) -> String {
+pub(super) fn format_interval(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+// Callers only pass non-zero sizes.
 fn format_size(size: u64) -> String {
-    if size == 0 {
-        return "0 B".into();
-    }
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut unit = 0;
     let mut val = size as f64;
@@ -249,21 +232,25 @@ fn format_size(size: u64) -> String {
     format!("{val:.2} {}", UNITS[unit])
 }
 
-fn collect_tracks(
-    rows: Option<&Vec<Value>>,
+/// Row adapters return `None` when `OnlineTrack::from_info` rejects the row (missing ids,
+/// hashes or media ids), so they skip only the fields they need to build the payload.
+fn collect_tracks<'a, I: IntoIterator<Item = Arc<Track>>>(
+    rows: Option<&'a Vec<Value>>,
     total: u64,
     page: u32,
-    mut map_row: impl FnMut(&Value, &mut Vec<Arc<Track>>),
+    map_row: impl FnMut(&'a Value) -> I,
 ) -> Result<SearchPage, ()> {
     if total > 0 && rows.is_none() {
         return Err(());
     }
-    let mut raw = Vec::new();
-    for row in rows.into_iter().flatten().take(PAGE_SIZE as usize) {
-        map_row(row, &mut raw);
-    }
     let mut seen = HashSet::new();
-    let tracks: Vec<_> = raw.into_iter().filter(|track| seen.insert(track.id.clone())).collect();
+    let tracks: Vec<_> = rows
+        .into_iter()
+        .flatten()
+        .take(PAGE_SIZE as usize)
+        .flat_map(map_row)
+        .filter(|track| seen.insert(track.id.clone()))
+        .collect();
     if tracks.is_empty() && rows.is_some_and(|r| !r.is_empty()) {
         return Err(());
     }
@@ -279,11 +266,7 @@ fn parse_kw(body: Value, page: u32) -> Result<SearchPage, ()> {
     if total > 0 && number(&body["SHOW"]) == Some(0) {
         return Err(());
     }
-    collect_tracks(body["abslist"].as_array(), total, page, |row, out| {
-        if let Some(track) = kw_track(row) {
-            out.push(track);
-        }
-    })
+    collect_tracks(body["abslist"].as_array(), total, page, kw_track)
 }
 
 fn kw_track(row: &Value) -> Option<Arc<Track>> {
@@ -342,21 +325,15 @@ fn parse_kg(body: Value, page: u32) -> Result<SearchPage, ()> {
     }
     let data = &body["data"];
     let total = number(&data["total"]).ok_or(())?;
-    collect_tracks(data["lists"].as_array(), total, page, |row, out| {
-        if let Some(track) = kg_track(row) {
-            out.push(track);
-        }
-        if let Some(grp) = row["Grp"].as_array() {
-            out.extend(grp.iter().filter_map(kg_track));
-        }
+    collect_tracks(data["lists"].as_array(), total, page, |row| {
+        kg_track(row)
+            .into_iter()
+            .chain(row["Grp"].as_array().into_iter().flatten().filter_map(kg_track))
     })
 }
 
 fn kg_track(item: &Value) -> Option<Arc<Track>> {
     let file_hash = item["FileHash"].as_str()?.trim();
-    if file_hash.is_empty() || super::id_string(&item["Audioid"]).is_none() {
-        return None;
-    }
     let mut types = Vec::new();
     for (size_key, hash_key, quality) in [
         ("FileSize", "FileHash", "128k"),
@@ -487,11 +464,7 @@ fn parse_tx(body: Value, page: u32) -> Result<SearchPage, ()> {
     }
     let data = &req["data"];
     let total = number(&data["meta"]["sum"]).ok_or(())?;
-    collect_tracks(data["body"]["song"]["list"].as_array(), total, page, |row, out| {
-        if let Some(track) = tx_track(row) {
-            out.push(track);
-        }
-    })
+    collect_tracks(data["body"]["song"]["list"].as_array(), total, page, tx_track)
 }
 
 fn tx_track(item: &Value) -> Option<Arc<Track>> {
@@ -502,9 +475,6 @@ fn tx_track(item: &Value) -> Option<Arc<Track>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| item["songmid"].as_str().map(str::trim).filter(|s| !s.is_empty()))?;
-    if media_mid.is_empty() {
-        return None;
-    }
     let mut types = Vec::new();
     for (key, quality) in [
         ("size_128mp3", "128k"),
@@ -576,11 +546,7 @@ fn parse_wy(body: Value, page: u32) -> Result<SearchPage, ()> {
     }
     let data = &body["data"];
     let total = number(&data["totalCount"]).unwrap_or_default();
-    collect_tracks(data["resources"].as_array(), total, page, |row, out| {
-        if let Some(track) = wy_track(row) {
-            out.push(track);
-        }
-    })
+    collect_tracks(data["resources"].as_array(), total, page, wy_track)
 }
 
 fn wy_track(entry: &Value) -> Option<Arc<Track>> {
@@ -621,41 +587,33 @@ fn wy_track(entry: &Value) -> Option<Arc<Track>> {
     .ok()
 }
 
-fn mg_sign(time: &str, query: &str) -> (&'static str, String) {
-    const DEVICE_ID: &str = "963B7AA0D21511ED807EE5846EC87D20";
+const MG_DEVICE_ID: &str = "963B7AA0D21511ED807EE5846EC87D20";
+
+fn mg_sign(time: &str, query: &str) -> String {
     const SIG_MD5: &str = "6cdc72a439cef99a3418d2a78aa28c73";
-    let raw = format!("{query}{SIG_MD5}yyapp2d16148780a1dcc7408e06336b98cfd50{DEVICE_ID}{time}");
-    (DEVICE_ID, md5_hex(raw.as_bytes()))
+    let raw = format!("{query}{SIG_MD5}yyapp2d16148780a1dcc7408e06336b98cfd50{MG_DEVICE_ID}{time}");
+    md5_hex(raw.as_bytes())
 }
 
 fn parse_mg(body: Value, page: u32) -> Result<SearchPage, ()> {
     if body["code"].as_str() != Some("000000") {
         return Err(());
     }
+    // A missing `songResultData` yields total 0 and no rows: an empty page.
     let data = &body["songResultData"];
-    if data.is_null() {
-        return Ok(SearchPage {
-            tracks: vec![],
-            has_next: false,
-            partial_failure: false,
-        });
-    }
     let total = number(&data["totalCount"]).unwrap_or_default();
-    collect_tracks(data["resultList"].as_array(), total, page, |group, out| {
-        if let Some(items) = group.as_array() {
-            out.extend(items.iter().filter_map(mg_track));
-        } else if let Some(track) = mg_track(group) {
-            out.push(track);
-        }
+    collect_tracks(data["resultList"].as_array(), total, page, |group| {
+        group
+            .as_array()
+            .map_or(std::slice::from_ref(group), Vec::as_slice)
+            .iter()
+            .filter_map(mg_track)
     })
 }
 
 fn mg_track(data: &Value) -> Option<Arc<Track>> {
     let song_id = super::id_string(&data["songId"])?;
     let copyright_id = data["copyrightId"].as_str()?.trim();
-    if copyright_id.is_empty() {
-        return None;
-    }
     let mut types = Vec::new();
     if let Some(formats) = data["audioFormats"].as_array() {
         for entry in formats {
@@ -1028,8 +986,6 @@ mod tests {
             eapi,
             "74A595527B7A1647174ADDB4F261E92F180F42F921F98E9D338C60DB20AF499CEA90E95FB2FDA117A0B5D8175C2F21E58373E20335FCAEFFFC254767452001FFDF6EEAFA9293AF7C6CC8E718741466295D866F31B4216E541BBA1515A215FEE8D76CFF0E76938EACAEF61FE01DBA83EB"
         );
-        let (device_id, sign) = mg_sign("1700000000000", "Fade");
-        assert_eq!(device_id, "963B7AA0D21511ED807EE5846EC87D20");
-        assert_eq!(sign.len(), 32);
+        assert_eq!(mg_sign("1700000000000", "Fade"), "7e7e5b92b6e01f831c555a7a39b41c27");
     }
 }

@@ -55,7 +55,6 @@ export component PlaybackButton inherits Rectangle {
 
 component VolumeButton inherits PlaybackButton {
     in-out property <float> volume;
-    callback change-volume(float);
 
     icon: root.volume > 0 ? IconSet.Volume2 : IconSet.VolumeX;
     icon-size: 19px;
@@ -127,7 +126,7 @@ component VolumeButton inherits PlaybackButton {
                     orientation: vertical;
                     accessible-label: root.label;
                     value <=> root.volume;
-                    released(v) => { root.change-volume(v); }
+                    released(v) => { PlaybackGlobal.change-volume(v); }
                 }
             }
         }
@@ -228,11 +227,6 @@ export component SeekBar inherits Rectangle {
 export component TransportButtons inherits HorizontalLayout {
     in property <bool> expanded;
     in property <bool> animate-transitions: true;
-    callback toggle-play();
-    callback play-next();
-    callback play-prev();
-    callback set-shuffle(bool);
-    callback switch-mode(LoopMode);
 
     height: root.expanded ? 48px : 40px;
     alignment: root.expanded ? space-between : center;
@@ -248,7 +242,7 @@ export component TransportButtons inherits HorizontalLayout {
         label: @tr("Shuffle");
         accessible-checkable: true;
         accessible-checked: PlaybackGlobal.shuffle;
-        clicked => { root.set-shuffle(!PlaybackGlobal.shuffle); }
+        clicked => { PlaybackGlobal.set-shuffle(!PlaybackGlobal.shuffle); }
     }
     PlaybackButton {
         y: (parent.height - self.height) / 2;
@@ -261,7 +255,7 @@ export component TransportButtons inherits HorizontalLayout {
         round: root.expanded;
         animate-transitions: root.animate-transitions;
         label: @tr("Previous track");
-        clicked => { root.play-prev(); }
+        clicked => { PlaybackGlobal.play-prev(); }
     }
     PlaybackButton {
         width: root.expanded ? 52px : 44px;
@@ -273,7 +267,7 @@ export component TransportButtons inherits HorizontalLayout {
         filled: true;
         animate-transitions: root.animate-transitions;
         label: PlaybackGlobal.paused ? @tr("Play") : @tr("Pause");
-        clicked => { root.toggle-play(); }
+        clicked => { PlaybackGlobal.toggle-play(); }
     }
     PlaybackButton {
         y: (parent.height - self.height) / 2;
@@ -286,7 +280,7 @@ export component TransportButtons inherits HorizontalLayout {
         round: root.expanded;
         animate-transitions: root.animate-transitions;
         label: @tr("Next track");
-        clicked => { root.play-next(); }
+        clicked => { PlaybackGlobal.play-next(); }
     }
     PlaybackButton {
         y: (parent.height - self.height) / 2;
@@ -300,11 +294,11 @@ export component TransportButtons inherits HorizontalLayout {
         accessible-checked: PlaybackGlobal.loop_mode != LoopMode.None;
         clicked => {
             if PlaybackGlobal.loop_mode == LoopMode.Playlist {
-                root.switch-mode(LoopMode.Track);
+                PlaybackGlobal.switch-mode(LoopMode.Track);
             } else if PlaybackGlobal.loop_mode == LoopMode.Track {
-                root.switch-mode(LoopMode.None);
+                PlaybackGlobal.switch-mode(LoopMode.None);
             } else {
-                root.switch-mode(LoopMode.Playlist);
+                PlaybackGlobal.switch-mode(LoopMode.Playlist);
             }
         }
     }
@@ -315,14 +309,7 @@ export component ControlPanel inherits Rectangle {
     background: Theme.surface;
 
     callback change-progress(float);
-    callback toggle-play();
-    callback play-next();
-    callback play-prev();
-    callback set-shuffle(bool);
-    callback switch-mode(LoopMode);
-    callback change-volume(float);
     callback open-now-playing();
-    pure callback format-duration(float) -> string;
 
     private property <bool> has-track: DisplayGlobal.current_song.id != "";
     private property <length> side-padding: 18px;
@@ -432,13 +419,7 @@ export component ControlPanel inherits Rectangle {
         width: (parent.width * 0.42).clamp(280px, 520px);
         height: 60px;
 
-        TransportButtons {
-            toggle-play => { root.toggle-play(); }
-            play-next => { root.play-next(); }
-            play-prev => { root.play-prev(); }
-            set-shuffle(value) => { root.set-shuffle(value); }
-            switch-mode(mode) => { root.switch-mode(mode); }
-        }
+        TransportButtons {}
 
         HorizontalLayout {
             height: 20px;
@@ -447,7 +428,7 @@ export component ControlPanel inherits Rectangle {
                 width: 36px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
-                text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs);
+                text: PlaybackGlobal.format-duration(seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs);
                 font-size: 11px;
                 color: Theme.text.with-alpha(0.6);
             }
@@ -462,7 +443,7 @@ export component ControlPanel inherits Rectangle {
             Text {
                 width: 36px;
                 vertical-alignment: center;
-                text: PlaybackGlobal.duration > 0 ? root.format-duration(PlaybackGlobal.duration) : "–:––";
+                text: PlaybackGlobal.duration > 0 ? PlaybackGlobal.format-duration(PlaybackGlobal.duration) : "–:––";
                 font-size: 11px;
                 color: Theme.text.with-alpha(0.6);
             }
@@ -473,6 +454,5 @@ export component ControlPanel inherits Rectangle {
         x: parent.width - self.width - root.side-padding;
         y: (parent.height - self.height) / 2;
         volume <=> PlaybackGlobal.volume;
-        change-volume(v) => { root.change-volume(v); }
     }
 }

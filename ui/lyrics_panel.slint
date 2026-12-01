@@ -5,7 +5,7 @@ import { PlaybackButton, SeekBar, TransportButtons } from "control_panel.slint";
 import { OnlineGlobal } from "online.slint";
 import { DisplayGlobal, PlaybackGlobal } from "state.slint";
 import { Theme } from "theme.slint";
-import { LoopMode, LyricItem, LyricWord, SongInfo } from "types.slint";
+import { LyricItem, LyricWord, SongInfo } from "types.slint";
 
 component ViewTab inherits Rectangle {
     in property <string> label;
@@ -153,7 +153,6 @@ component VolumeIconButton inherits Rectangle {
 
 component AtmosphericVolumeBar inherits HorizontalLayout {
     in-out property <float> volume;
-    callback change-volume(float);
 
     private property <float> saved-volume: 0.7;
     private property <float> pointer-volume: (track-touch.mouse-x / max(1px, track-touch.width)).clamp(0, 1);
@@ -176,7 +175,7 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
             } else {
                 root.volume = root.saved-volume > 0.05 ? root.saved-volume : 0.7;
             }
-            root.change-volume(root.volume);
+            PlaybackGlobal.change-volume(root.volume);
         }
     }
 
@@ -195,16 +194,16 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
         accessible-action-set-value(value) => {
             if value.is-float() {
                 root.volume = value.to-float().clamp(0, 1);
-                root.change-volume(root.volume);
+                PlaybackGlobal.change-volume(root.volume);
             }
         }
         accessible-action-increment => {
             root.volume = min(1, root.volume + 0.05);
-            root.change-volume(root.volume);
+            PlaybackGlobal.change-volume(root.volume);
         }
         accessible-action-decrement => {
             root.volume = max(0, root.volume - 0.05);
-            root.change-volume(root.volume);
+            PlaybackGlobal.change-volume(root.volume);
         }
 
         Rectangle {
@@ -245,14 +244,14 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
             moved => {
                 if self.pressed {
                     root.volume = root.pointer-volume;
-                    root.change-volume(root.volume);
+                    PlaybackGlobal.change-volume(root.volume);
                 }
             }
             pointer-event(event) => {
                 if event.button == PointerEventButton.left {
                     if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
                         root.volume = root.pointer-volume;
-                        root.change-volume(root.volume);
+                        PlaybackGlobal.change-volume(root.volume);
                     }
                 }
             }
@@ -263,12 +262,12 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
             key-pressed(event) => {
                 if event.text == Key.Home {
                     root.volume = 0;
-                    root.change-volume(0);
+                    PlaybackGlobal.change-volume(0);
                     return accept;
                 }
                 if event.text == Key.End {
                     root.volume = 1;
-                    root.change-volume(1);
+                    PlaybackGlobal.change-volume(1);
                     return accept;
                 }
                 return reject;
@@ -282,7 +281,7 @@ component AtmosphericVolumeBar inherits HorizontalLayout {
         label: @tr("Max volume");
         clicked => {
             root.volume = 1;
-            root.change-volume(1);
+            PlaybackGlobal.change-volume(1);
         }
     }
 }
@@ -713,14 +712,7 @@ export component NowPlaying inherits Rectangle {
 
     callback dismiss();
     callback seek(float);
-    callback toggle-play();
-    callback play-next();
-    callback play-prev();
     callback play-playlist-track(string);
-    callback set-shuffle(bool);
-    callback switch-mode(LoopMode);
-    callback change-volume(float);
-    pure callback format-duration(float) -> string;
 
     private property <length> gutter: (root.width * 0.055).clamp(36px, 84px);
     private property <length> bottom-padding: (root.height * 0.055).clamp(20px, 48px);
@@ -758,9 +750,7 @@ export component NowPlaying inherits Rectangle {
 
     function wake-chrome() {
         root.idle-ticks = 0;
-        if !root.pointer-active {
-            root.pointer-active = true;
-        }
+        root.pointer-active = true;
         if root.auto-hide-chrome && !chrome-idle.running {
             chrome-idle.start();
         }
@@ -1013,7 +1003,7 @@ export component NowPlaying inherits Rectangle {
                     left-time := Text {
                         x: 0px;
                         y: (parent.height - self.height) / 2;
-                        text: root.format-duration(seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs);
+                        text: PlaybackGlobal.format-duration(seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs);
                         color: Theme.text.with-alpha(0.62);
                         font-size: 11px;
                     }
@@ -1054,8 +1044,8 @@ export component NowPlaying inherits Rectangle {
                         right-time := Text {
                             text: PlaybackGlobal.duration > 0
                                 ? (root.show-remaining
-                                    ? "-\{root.format-duration(PlaybackGlobal.duration - (seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs))}"
-                                    : root.format-duration(PlaybackGlobal.duration))
+                                    ? "-\{PlaybackGlobal.format-duration(PlaybackGlobal.duration - (seek-bar.dragging ? seek-bar.displayed-position : PlaybackGlobal.progress_secs))}"
+                                    : PlaybackGlobal.format-duration(PlaybackGlobal.duration))
                                 : "–:––";
                             color: time-touch.has-hover ? Theme.text.with-alpha(0.9) : Theme.text.with-alpha(0.62);
                             font-size: 11px;
@@ -1074,18 +1064,12 @@ export component NowPlaying inherits Rectangle {
             TransportButtons {
                 expanded: true;
                 animate-transitions: !root.sliding;
-                toggle-play => { root.toggle-play(); }
-                play-next => { root.play-next(); }
-                play-prev => { root.play-prev(); }
-                set-shuffle(value) => { root.set-shuffle(value); }
-                switch-mode(mode) => { root.switch-mode(mode); }
             }
 
             Rectangle { height: 8px + 10px * root.vertical-space; }
 
             AtmosphericVolumeBar {
                 volume <=> PlaybackGlobal.volume;
-                change-volume(value) => { root.change-volume(value); }
             }
         }
 

@@ -38,16 +38,11 @@ pub async fn request(client: &Client, msg: &Value) -> Result<Value> {
     let method_str = options["method"].as_str().unwrap_or("get").to_ascii_uppercase();
     let method = Method::from_bytes(method_str.as_bytes())?;
     let mut url = http_url(&msg["url"])?;
+    // JSON numbers are finite. Missing or non-positive values use the 60 s cap.
     let timeout = options["timeout"]
-        .as_u64()
-        .or_else(|| {
-            options["timeout"]
-                .as_f64()
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .map(|n| n.min(60_000.0).ceil() as u64)
-        })
-        .filter(|n| *n > 0)
-        .unwrap_or(60_000);
+        .as_f64()
+        .filter(|n| *n > 0.0)
+        .map_or(60_000, |n| n.min(60_000.0).ceil() as u64);
     let mut req_headers = Vec::new();
     let mut content_type = None;
     if let Some(headers) = options["headers"].as_object() {
@@ -85,8 +80,7 @@ pub async fn request(client: &Client, msg: &Value) -> Result<Value> {
             url.set_query(Some(&combined));
         }
     }
-    let mut req =
-        client.request(method.clone(), url).timeout(Duration::from_millis(timeout.min(60_000)));
+    let mut req = client.request(method.clone(), url).timeout(Duration::from_millis(timeout));
     for (name, value) in req_headers {
         req = req.header(name, value);
     }

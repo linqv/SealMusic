@@ -80,10 +80,7 @@ impl Pcm {
                 || ring.slots() < self.block
             {
                 drop(guard);
-                if self.cancelled.load(Ordering::Acquire) {
-                    break;
-                }
-                // A wake arriving before park is kept as a token.
+                // A wake arriving before park is kept as a token, so a cancel is never missed.
                 thread::park();
                 continue;
             }
@@ -91,9 +88,6 @@ impl Pcm {
             // Only the decoder and seek share this lock. The audio callback reads the ring directly.
             samples.clear();
             samples.extend(guard.by_ref().take(self.block));
-            if self.cancelled.load(Ordering::Acquire) {
-                break;
-            }
             // Preserve complete interleaved frames, including at the end of a malformed input.
             let len = samples.len() / channels * channels;
             ring.push_entire_slice(&samples[..len]).unwrap();

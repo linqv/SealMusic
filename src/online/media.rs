@@ -37,27 +37,21 @@ fn origin_label(url: &str) -> String {
     Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "<invalid>".into())
 }
 
-async fn fetch_response<S, Fut>(
+async fn fetch_response(
     client: &Client,
     context: &str,
-    mut state: S,
-    mut resolve: impl FnMut(S) -> Fut,
-) -> Result<Response>
-where
-    Fut: std::future::Future<Output = (S, Result<String>)>,
-{
-    let transfer = || (OnlineIssue::Transfer, context.to_owned());
-    let mut ready = None;
-    for attempt in 0..2 {
-        let (next_state, resolved) = resolve(state).await;
-        state = next_state;
-        let url = resolved?;
+    mut resolve: impl AsyncFnMut() -> Result<String>,
+) -> Result<Response> {
+    let mut retried = false;
+    loop {
+        let url = resolve().await?;
         let origin = origin_label(&url);
         let response = client.get(&url).send().await.map_err(|e| {
             log::warn!("Media request failed ({context}, {origin}): {}", e.without_url());
-            transfer()
+            (OnlineIssue::Transfer, context.to_owned())
         })?;
-        if attempt == 0 && expired(&url, &response) {
+        if !retried && expired(&url, &response) {
+            retried = true;
             log::info!("Media URL expired ({context}, {origin}); re-resolving once");
             continue;
         }
@@ -66,10 +60,8 @@ where
             log::warn!("Media HTTP error ({context}, {origin}): HTTP {code}");
             return Err((OnlineIssue::Transfer, format!("HTTP {code}")));
         }
-        ready = Some(response);
-        break;
+        return Ok(response);
     }
-    ready.ok_or_else(transfer)
 }
 
 pub async fn prepare(
@@ -86,25 +78,16 @@ pub async fn prepare(
         .unwrap_or_else(|| source.to_owned());
     let client = api_client().ok_or_else(|| (OnlineIssue::Transfer, context.clone()))?;
 
-    // Drop the script worker subprocess as soon as we have a non-expired media response.
-    let response = {
-        let session = script.session(alert).await?;
-        fetch_response(&client, &context, session, |mut session| {
-            let action = &action;
-            let context = &context;
-            async move {
-                let res = session.resolve(action).await.map_err(|e| {
-                    log::warn!(
-                        "LX source resolve failed ({context}): {}",
-                        sanitize_log(&e.to_string())
-                    );
-                    (OnlineIssue::Resolve, context.clone())
-                });
-                (session, res)
-            }
+    // The closure owns the script worker, so it exits as soon as fetch_response returns.
+    let mut session = script.session(alert).await?;
+    let label = context.clone();
+    let response = fetch_response(&client, &context, async move || {
+        session.resolve(&action).await.map_err(|e| {
+            log::warn!("LX source resolve failed ({label}): {}", sanitize_log(&e.to_string()));
+            (OnlineIssue::Resolve, label.clone())
         })
-        .await?
-    };
+    })
+    .await?;
 
     download_and_decode(response, &context, LIMIT, resume, finished).await
 }
@@ -181,14 +164,13 @@ mod tests {
         ]);
         let mut calls = 0usize;
         let decoder = runtime().block_on(async {
-            let response = fetch_response(&client(), "wy · flac", (), |()| {
+            let response = fetch_response(&client(), "wy · flac", async || {
                 calls += 1;
-                let url = if calls == 1 {
+                Ok(if calls == 1 {
                     format!("{origin}/song.flac?expires=1")
                 } else {
                     format!("{origin}/song.flac?expires=4102444800")
-                };
-                async move { ((), Ok(url)) }
+                })
             })
             .await
             .unwrap();
@@ -302,11 +284,9 @@ mod tests {
         ]);
         let mut calls = 0usize;
         let err = runtime().block_on(async {
-            let url = format!("{origin}/expired");
-            fetch_response(&client(), "wy · 128k", (), |()| {
+            fetch_response(&client(), "wy · 128k", async || {
                 calls += 1;
-                let url = url.clone();
-                async move { ((), Ok(url)) }
+                Ok(format!("{origin}/expired"))
             })
             .await
             .unwrap_err()
@@ -320,11 +300,9 @@ mod tests {
             serve(vec![http_response("403 Forbidden", &[("Content-Length", "0")], b"")]);
         let mut calls2 = 0usize;
         let err2 = runtime().block_on(async {
-            let url = format!("{origin2}/denied");
-            fetch_response(&client(), "wy · 128k", (), |()| {
+            fetch_response(&client(), "wy · 128k", async || {
                 calls2 += 1;
-                let url = url.clone();
-                async move { ((), Ok(url)) }
+                Ok(format!("{origin2}/denied"))
             })
             .await
             .unwrap_err()
@@ -345,34 +323,25 @@ mod tests {
         runtime().block_on(async {
             let c = client();
 
-            let resp_cl = fetch_response(&c, "wy · 128k", (), |()| {
-                let url = format!("{origin}/cl");
-                async move { ((), Ok(url)) }
-            })
-            .await
-            .unwrap();
+            let resp_cl =
+                fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/cl"))).await.unwrap();
             let err_cl =
                 download_and_decode(resp_cl, "wy · 128k", 128, false, || {}).await.err().unwrap();
             assert_eq!(err_cl, (OnlineIssue::Transfer, "256 MiB".into()));
 
-            let resp_stream = fetch_response(&c, "wy · 128k", (), |()| {
-                let url = format!("{origin}/stream");
-                async move { ((), Ok(url)) }
-            })
-            .await
-            .unwrap();
+            let resp_stream =
+                fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/stream")))
+                    .await
+                    .unwrap();
             let err_stream = download_and_decode(resp_stream, "wy · 128k", 128, false, || {})
                 .await
                 .err()
                 .unwrap();
             assert_eq!(err_stream, (OnlineIssue::Transfer, "256 MiB".into()));
 
-            let resp_bad = fetch_response(&c, "wy · 128k", (), |()| {
-                let url = format!("{origin}/bad");
-                async move { ((), Ok(url)) }
-            })
-            .await
-            .unwrap();
+            let resp_bad = fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/bad")))
+                .await
+                .unwrap();
             let err_bad = download_and_decode(resp_bad, "wy · 128k", LIMIT, false, || {})
                 .await
                 .err()

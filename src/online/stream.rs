@@ -291,13 +291,14 @@ pub(super) async fn download_and_decode(
     let label = context.to_owned();
     let download = tokio::spawn(async move {
         let result = receive(&dest, response, limit, &label).await;
+        let complete = result.is_ok();
         {
             let mut state = dest.progress.lock().unwrap();
             state.failure = result.err();
             state.finished = true;
         }
         dest.changed.notify_all();
-        if dest.progress.lock().unwrap().failure.is_none() {
+        if complete {
             let cache = dest.clone();
             let probe_label = label.clone();
             if tokio::task::spawn_blocking(move || cache.probe_complete_file(&probe_label))
@@ -330,14 +331,11 @@ pub(super) async fn download_and_decode(
         .map(|q| q.with_fallback_sample_rate(Some(fallback_sr)))
         .or_else(|| {
             let written = cache.progress.lock().unwrap().written;
-            let probe_len = written.min(64 * 1024) as usize;
-            let mut header = vec![0u8; probe_len];
-            let bytes = if probe_len > 0 && cache.file.read_exact_at(&mut header, 0).is_ok() {
-                &header[..]
-            } else {
-                &[]
-            };
-            metadata::probe_header_quality(bytes, fallback_sr)
+            let mut header = vec![0u8; written.min(64 * 1024) as usize];
+            if cache.file.read_exact_at(&mut header, 0).is_err() {
+                header.clear();
+            }
+            metadata::probe_header_quality(&header, fallback_sr)
         });
     Ok(PreparedAudio {
         source: Box::new(StreamAudio {

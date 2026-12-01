@@ -578,7 +578,7 @@ component ImportedSourceRow inherits Rectangle {
 export component SettingsPanel inherits Rectangle {
     in property <string> version;
     callback set_lang(string);
-    callback set_follow_system_theme(bool);
+    callback set_follow_system_theme();
     callback set_light_theme(bool);
     callback open-upstream();
     callback select_song_dir();
@@ -757,7 +757,7 @@ export component SettingsPanel inherits Rectangle {
                         selected(value) => {
                             if value == "system" {
                                 DisplayGlobal.follow_system_theme = true;
-                                root.set_follow_system_theme(true);
+                                root.set_follow_system_theme();
                             } else {
                                 DisplayGlobal.follow_system_theme = false;
                                 root.set_light_theme(value == "light");

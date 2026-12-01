@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -15,7 +16,7 @@ use lofty::{
     picture::PictureType,
     probe::Probe,
     properties::FileProperties,
-    tag::{Accessor, ItemKey},
+    tag::{Accessor, ItemKey, Tag},
 };
 
 use super::{
@@ -31,32 +32,24 @@ const AMBIENT_BLUR_SOURCE_DIMENSION: u32 = 32;
 const AMBIENT_BLUR_SIGMA: f32 = 3.5;
 const MAX_RAW_COVER_BYTES: usize = 512 * 1024;
 
+fn main_tag(file: &TaggedFile) -> Option<&Tag> {
+    file.primary_tag().or_else(|| file.first_tag())
+}
+
 pub fn read_meta_info(path: &Path) -> Result<Track, FileParseError> {
     let tagged = Probe::open(path)?.options(ParseOptions::new().read_cover_art(false)).read()?;
-    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-    let title = tag
-        .and_then(Accessor::title)
-        .map(|s| slint::SharedString::from(s.as_ref()))
-        .unwrap_or_else(|| {
-            slint::SharedString::from(
-                path.file_stem().unwrap_or_default().to_string_lossy().as_ref(),
-            )
-        });
-    let artist = tag
-        .and_then(Accessor::artist)
-        .map(|s| slint::SharedString::from(s.as_ref()))
-        .unwrap_or_else(|| slint::SharedString::from("unknown"));
-    let mut track = Track::new(
-        TrackId::local(path),
-        TrackOrigin::Local(path.to_owned()),
-        title,
-        artist,
-        tagged.properties().duration(),
-    );
-    if let Some(album) = tag.and_then(Accessor::album).filter(|s| !s.is_empty()) {
-        track.album = slint::SharedString::from(album.as_ref());
-    }
-    Ok(track)
+    let tag = main_tag(&tagged);
+    let text = |value: Option<Cow<'_, str>>| value.map(|s| slint::SharedString::from(s.as_ref()));
+    Ok(Track {
+        id: TrackId::local(path),
+        origin: TrackOrigin::Local(path.to_owned()),
+        title: text(tag.and_then(Accessor::title)).unwrap_or_else(|| {
+            path.file_stem().unwrap_or_default().to_string_lossy().as_ref().into()
+        }),
+        artist: text(tag.and_then(Accessor::artist)).unwrap_or_else(|| "unknown".into()),
+        album: text(tag.and_then(Accessor::album)).unwrap_or_default(),
+        duration: tagged.properties().duration(),
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -159,32 +152,24 @@ impl AudioQuality {
     }
 
     pub fn display_label(&self) -> slint::SharedString {
-        let sr = self.sample_rate.filter(|&r| r > 0).map(format_sample_rate);
-        let bd = self.bit_depth.filter(|&b| b > 0);
-        let br = self.bitrate_kbps.filter(|&b| b > 0);
-        let text = match self.codec {
-            Some(codec) if codec.is_lossless() => match (bd, sr) {
-                (Some(bits), Some(rate)) => format!("{} · {bits}bit/{rate}", codec.label()),
-                (None, Some(rate)) => format!("{} · {rate}", codec.label()),
-                (Some(bits), None) => format!("{} · {bits}bit", codec.label()),
-                (None, None) => match br {
-                    Some(kbps) => format!("{} · {kbps}kbps", codec.label()),
-                    None => codec.label().to_owned(),
-                },
-            },
-            Some(codec) => match (br, sr) {
-                (Some(kbps), _) => format!("{} · {kbps}kbps", codec.label()),
-                (None, Some(rate)) => format!("{} · {rate}", codec.label()),
-                (None, None) => codec.label().to_owned(),
-            },
-            None => match (bd, sr, br) {
-                (Some(bits), Some(rate), _) => format!("{bits}bit/{rate}"),
-                (_, _, Some(kbps)) => format!("{kbps}kbps"),
-                (_, Some(rate), None) => rate,
-                _ => String::new(),
-            },
+        let rate = self.sample_rate.filter(|&r| r > 0).map(format_sample_rate);
+        let bits = self.bit_depth.filter(|&b| b > 0);
+        let kbps = self.bitrate_kbps.filter(|&b| b > 0).map(|kbps| format!("{kbps}kbps"));
+        let lossless = self.codec.is_some_and(AudioCodec::is_lossless);
+        let detail = match (bits, rate) {
+            (Some(bits), Some(rate)) if lossless || self.codec.is_none() => {
+                Some(format!("{bits}bit/{rate}"))
+            }
+            (Some(bits), None) if lossless => Some(format!("{bits}bit")),
+            (None, rate) if lossless => rate.or(kbps),
+            (_, rate) => kbps.or(rate),
         };
-        text.into()
+        match (self.codec, detail) {
+            (Some(codec), Some(detail)) => format!("{} · {detail}", codec.label()),
+            (Some(codec), None) => codec.label().to_owned(),
+            (None, detail) => detail.unwrap_or_default(),
+        }
+        .into()
     }
 }
 
@@ -296,7 +281,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<DynamicImage> {
     }
 }
 
-fn decode_scaled_cover(bytes: &[u8]) -> Option<DynamicImage> {
+fn decode_cover(bytes: &[u8]) -> Option<TrackDetails> {
     let img = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         decode_jpeg(bytes)?
     } else {
@@ -309,16 +294,10 @@ fn decode_scaled_cover(bytes: &[u8]) -> Option<DynamicImage> {
         reader.limits(limits);
         reader.decode().ok()?
     };
-    Some(scale_cover(img))
-}
-
-fn decode_cover(bytes: &[u8]) -> Option<TrackDetails> {
-    let img = decode_scaled_cover(bytes)?;
-    let cover_rgba = img.into_rgba8();
-    let ambient = make_ambient_cover(&cover_rgba);
+    let cover = scale_cover(img).into_rgba8();
     Some(TrackDetails {
-        cover: Some(cover_rgba.into()),
-        ambient: Some(ambient),
+        ambient: Some(make_ambient_cover(&cover)),
+        cover: Some(cover.into()),
         ..TrackDetails::default()
     })
 }
@@ -334,9 +313,9 @@ fn lerp_stop(a: [u8; 4], b: [u8; 4], t: f32) -> [f32; 4] {
 
 fn sample_scrim(stops: [[u8; 4]; 3], t: f32) -> [f32; 4] {
     if t <= 0.55 {
-        lerp_stop(stops[0], stops[1], (t / 0.55).clamp(0.0, 1.0))
+        lerp_stop(stops[0], stops[1], t / 0.55)
     } else {
-        lerp_stop(stops[1], stops[2], ((t - 0.55) / 0.45).clamp(0.0, 1.0))
+        lerp_stop(stops[1], stops[2], (t - 0.55) / 0.45)
     }
 }
 
@@ -345,7 +324,8 @@ fn composite_ambient_pixel(rgba: [u8; 4], base: [u8; 3], scrim: [f32; 4]) -> sli
     let scrim_a = scrim[3];
     let blend = |ch: u8, b: u8, s: f32| -> u8 {
         let over_base = f32::from(ch) * cover_a + f32::from(b) * (1.0 - cover_a);
-        (over_base * (1.0 - scrim_a) + s * scrim_a).round().clamp(0.0, 255.0) as u8
+        // Float-to-int casts saturate, so this cannot wrap.
+        (over_base * (1.0 - scrim_a) + s * scrim_a).round() as u8
     };
     slint::Rgb8Pixel::new(
         blend(rgba[0], base[0], scrim[0]),
@@ -487,7 +467,7 @@ fn extract_details(
     audio_quality: Option<AudioQuality>,
     path: Option<&Path>,
 ) -> TrackDetails {
-    let tag = tagged.and_then(|file| file.primary_tag().or_else(|| file.first_tag()));
+    let tag = tagged.and_then(main_tag);
     let picture = tag.and_then(|tag| {
         tag.get_picture_type(PictureType::CoverFront).or_else(|| tag.pictures().first())
     });
@@ -548,38 +528,28 @@ fn parse_mp3_frame_header(header: [u8; 4]) -> Option<(u32, u32, usize)> {
     const MPEG2_SR: [u32; 3] = [22_050, 24_000, 16_000];
     const MPEG25_SR: [u32; 3] = [11_025, 12_000, 8_000];
 
-    if header[0] != 0xFF || (header[1] & 0xE0) != 0xE0 {
-        return None;
-    }
-    let version = (header[1] >> 3) & 0x03;
     let layer = (header[1] >> 1) & 0x03;
-    if version == 1 || layer != 1 {
-        return None;
-    }
     let br_idx = usize::from((header[2] >> 4) & 0x0F);
     let sr_idx = usize::from((header[2] >> 2) & 0x03);
-    if br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+    if header[0] != 0xFF
+        || (header[1] & 0xE0) != 0xE0
+        || layer != 1
+        || br_idx == 0
+        || br_idx == 15
+        || sr_idx == 3
+    {
         return None;
     }
-    let bitrate = if version == 3 {
-        MPEG1_L3_BITRATES[br_idx]
-    } else {
-        MPEG2_L3_BITRATES[br_idx]
-    };
-    let sample_rate = match version {
-        3 => MPEG1_SR[sr_idx],
-        2 => MPEG2_SR[sr_idx],
-        0 => MPEG25_SR[sr_idx],
+    let (bitrates, sample_rates, coeff) = match (header[1] >> 3) & 0x03 {
+        3 => (&MPEG1_L3_BITRATES, MPEG1_SR, 144_000),
+        2 => (&MPEG2_L3_BITRATES, MPEG2_SR, 72_000),
+        0 => (&MPEG2_L3_BITRATES, MPEG25_SR, 72_000),
         _ => return None,
     };
+    let (bitrate, sample_rate) = (bitrates[br_idx], sample_rates[sr_idx]);
     let padding = usize::from((header[2] >> 1) & 0x01);
-    let coeff = if version == 3 {
-        144_000
-    } else {
-        72_000
-    };
     let frame_len = (coeff * bitrate as usize) / sample_rate as usize + padding;
-    (frame_len >= 4).then_some((bitrate, sample_rate, frame_len))
+    Some((bitrate, sample_rate, frame_len))
 }
 
 #[cfg(target_os = "linux")]
@@ -600,7 +570,7 @@ pub fn probe_header_quality(bytes: &[u8], fallback_sample_rate: u32) -> Option<A
             return Some(AudioQuality {
                 codec: Some(AudioCodec::Flac),
                 sample_rate: (sr > 0).then_some(sr).or(fallback_sr),
-                bit_depth: (bd > 0).then_some(bd),
+                bit_depth: Some(bd),
                 bitrate_kbps: None,
             });
         }
@@ -647,15 +617,14 @@ pub fn probe_header_quality(bytes: &[u8], fallback_sample_rate: u32) -> Option<A
         }
     }
 
-    let scan_limit = body.len().saturating_sub(4).min(4096);
-    for i in 0..=scan_limit {
-        if let Some(hdr) = body.get(i..i + 4)
-            && let Some((bitrate, sr, frame_len)) =
-                parse_mp3_frame_header([hdr[0], hdr[1], hdr[2], hdr[3]])
+    for i in 0..body.len().min(4097) {
+        if let Some((bitrate, sr, frame_len)) =
+            body[i..].first_chunk().and_then(|hdr| parse_mp3_frame_header(*hdr))
         {
-            let second_ok = body.get(i + frame_len..i + frame_len + 4).is_none_or(|next| {
-                parse_mp3_frame_header([next[0], next[1], next[2], next[3]]).is_some()
-            });
+            let second_ok = body
+                .get(i + frame_len..)
+                .and_then(<[u8]>::first_chunk)
+                .is_none_or(|next| parse_mp3_frame_header(*next).is_some());
             if second_ok {
                 let frame_slice = &body[i..body.len().min(i + frame_len.min(200))];
                 let is_vbr_header = frame_slice.windows(4).any(|w| w == b"Xing" || w == b"VBRI");

@@ -36,34 +36,23 @@ fn read_track(path: &Path) -> Option<Arc<Track>> {
 fn scan_parallel(paths: &[PathBuf]) -> Vec<Arc<Track>> {
     let threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2);
     let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut chunk = Vec::new();
+        while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+            chunk.extend(read_track(path));
+        }
+        chunk
+    };
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            if let Ok(handle) =
-                std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(scope, || {
-                    let mut chunk = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(path) = paths.get(idx) else {
-                            break;
-                        };
-                        if let Some(track) = read_track(path) {
-                            chunk.push(track);
-                        }
-                    }
-                    chunk
-                })
-            {
-                handles.push(handle);
-            }
-        }
-        let mut out = Vec::with_capacity(paths.len());
-        if handles.is_empty() {
-            out.extend(paths.iter().filter_map(|p| read_track(p)));
-            return out;
-        }
-        for handle in handles {
-            if let Ok(chunk) = handle.join() {
+        // The calling thread reads too, so a failed spawn only lowers parallelism.
+        let helpers: Vec<_> = (1..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(scope, worker).ok()
+            })
+            .collect();
+        let mut out = worker();
+        for helper in helpers {
+            if let Ok(chunk) = helper.join() {
                 out.extend(chunk);
             }
         }

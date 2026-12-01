@@ -11,6 +11,13 @@ export global PlaybackGlobal {
     in property <bool> shuffle;
     in-out property <float> volume;
     in property <string> audio-quality;
+    callback toggle-play();
+    callback play-next();
+    callback play-prev();
+    callback set-shuffle(bool);
+    callback switch-mode(LoopMode);
+    callback change-volume(float);
+    pure callback format-duration(float) -> string;
 }
 
 // === Group 2: Display & settings state ===

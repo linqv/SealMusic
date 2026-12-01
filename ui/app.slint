@@ -96,23 +96,16 @@ export component MainWindow inherits Window {
     resize-border-width: root.maximized ? 0px : 5px;
     background: Theme.panel;
     forward-focus: content-pane;
-    callback toggle_play();
     callback play(SongInfo);
     callback play_playlist_track(string);
-    callback play_next();
-    callback play_prev();
     callback change_progress(float);
     callback seek_relative(int);
     callback quit();
-    callback set_shuffle(bool);
-    callback switch_mode(LoopMode);
     callback sort_song_list(SortKey, bool);
     callback set_lang(string);
-    callback change_volume(float);
-    callback set_follow_system_theme(bool);
+    callback set_follow_system_theme();
     callback select_song_dir();
     callback search_songs(string);
-    pure callback format_duration(float) -> string;
     pure callback open_url_in_browser(string);
     callback prev-lyric-time() -> float;
     callback next-lyric-time() -> float;
@@ -258,7 +251,7 @@ export component MainWindow inherits Window {
                                 version: root.version;
                                 open-upstream => { root.open_url_in_browser("https://github.com/Jordan-Haidee/zeedle"); }
                                 set_lang(l) => { root.set_lang(l); }
-                                set_follow_system_theme(yes) => { root.set_follow_system_theme(yes); }
+                                set_follow_system_theme => { root.set_follow_system_theme(); }
                                 set_light_theme(yes) => { root.set_light_theme(yes); }
                                 select_song_dir => { root.select_song_dir(); }
                             }
@@ -278,14 +271,7 @@ export component MainWindow inherits Window {
 
                         ControlPanel {
                             change-progress(pos) => { root.change_progress(pos); root.focus(); }
-                            toggle-play => { root.toggle_play(); }
-                            play-next => { root.play_next(); }
-                            play-prev => { root.play_prev(); }
-                            set-shuffle(value) => { root.set_shuffle(value); }
-                            switch-mode(mode) => { root.switch_mode(mode); }
-                            change-volume(value) => { root.change_volume(value); }
                             open-now-playing => { root.set-now-playing(true); }
-                            format-duration(value) => { return root.format_duration(value); }
                         }
                     }
                 }
@@ -304,14 +290,7 @@ export component MainWindow inherits Window {
                     show-playlist <=> root.show-playlist;
                     dismiss => { root.set-now-playing(false); }
                     seek(pos) => { root.change_progress(pos); root.focus(); }
-                    toggle-play => { root.toggle_play(); }
-                    play-next => { root.play_next(); }
-                    play-prev => { root.play_prev(); }
                     play-playlist-track(id) => { root.play_playlist_track(id); }
-                    set-shuffle(value) => { root.set_shuffle(value); }
-                    switch-mode(mode) => { root.switch_mode(mode); }
-                    change-volume(value) => { root.change_volume(value); }
-                    format-duration(value) => { return root.format_duration(value); }
                 }
             }
 
@@ -335,7 +314,7 @@ export component MainWindow inherits Window {
 
             KeyBinding {
                 keys: @keys(Space);
-                activated => { root.toggle_play(); root.focus(); }
+                activated => { PlaybackGlobal.toggle-play(); root.focus(); }
             }
 
             KeyBinding {
@@ -352,7 +331,7 @@ export component MainWindow inherits Window {
 
             KeyBinding {
                 keys: @keys(DownArrow);
-                activated => { root.play_next(); root.focus(); }
+                activated => { PlaybackGlobal.play-next(); root.focus(); }
             }
 
             KeyBinding {
@@ -369,7 +348,7 @@ export component MainWindow inherits Window {
 
             KeyBinding {
                 keys: @keys(UpArrow);
-                activated => { root.play_prev(); root.focus(); }
+                activated => { PlaybackGlobal.play-prev(); root.focus(); }
             }
 
             KeyBinding {

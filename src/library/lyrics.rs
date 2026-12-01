@@ -65,81 +65,62 @@ fn parse_stamp_seconds(stamp: &str) -> Option<f32> {
 /// Parses enhanced LRC inline word timestamps (`<mm:ss.xx>word`), returning the
 /// clean joined text and any extracted word spans (durations finalized later).
 fn parse_inline_words(raw: &str, line_time: f32) -> (slint::SharedString, Vec<LyricWord>) {
-    if !raw.contains('<') {
-        return (raw.trim().into(), Vec::new());
-    }
-
-    let mut plain = String::with_capacity(raw.len());
-    let mut words: Vec<LyricWord> = Vec::new();
-    let mut cur_start: Option<f32> = None;
-    let mut cur_text = String::new();
-    let mut found_tag = false;
+    let mut words = Vec::new();
+    // Start of the word being collected; `None` until the first valid tag.
+    let mut start: Option<f32> = None;
+    let mut text = String::new();
     let mut rest = raw;
 
     while let Some(open) = rest.find('<') {
-        let before = &rest[..open];
-        let after = &rest[open + 1..];
-        if let Some((tag, tail)) = after.split_once('>')
-            && let Some(ts) = parse_stamp_seconds(tag)
-        {
-            if !before.is_empty() {
-                plain.push_str(before);
-                if !found_tag {
-                    cur_start = Some(line_time);
-                }
-                cur_text.push_str(before);
-            }
-            if let Some(start) = cur_start.take()
-                && !cur_text.is_empty()
-            {
-                words.push(LyricWord {
-                    time: start,
-                    duration: (ts - start).max(0.0),
-                    text: slint::SharedString::from(cur_text.as_str()),
-                });
-                cur_text.clear();
-            }
-            found_tag = true;
-            cur_start = Some(ts);
-            rest = tail;
+        let (before, after) = (&rest[..open], &rest[open + 1..]);
+        let Some((ts, tail)) =
+            after.split_once('>').and_then(|(tag, tail)| Some((parse_stamp_seconds(tag)?, tail)))
+        else {
+            text.push_str(before);
+            text.push('<');
+            rest = after;
             continue;
+        };
+        if !before.is_empty() {
+            text.push_str(before);
+            start.get_or_insert(line_time);
         }
-        plain.push_str(before);
-        plain.push('<');
-        cur_text.push_str(before);
-        cur_text.push('<');
-        rest = after;
+        if let Some(start) = start
+            && !text.is_empty()
+        {
+            words.push(LyricWord {
+                time: start,
+                duration: (ts - start).max(0.0),
+                text: text.as_str().into(),
+            });
+            text.clear();
+        }
+        start = Some(ts);
+        rest = tail;
     }
+    text.push_str(rest);
 
-    if !rest.is_empty() {
-        plain.push_str(rest);
-        cur_text.push_str(rest);
-    }
-
-    if !found_tag {
+    let Some(start) = start else {
         return (raw.trim().into(), Vec::new());
-    }
-
-    if let Some(start) = cur_start
-        && !cur_text.is_empty()
-    {
+    };
+    if !text.is_empty() {
         words.push(LyricWord {
             time: start,
             duration: 0.0,
-            text: slint::SharedString::from(cur_text.as_str()),
+            text: text.into(),
         });
     }
     words.shrink_to_fit();
-
+    // Every character after a valid tag lands in exactly one word.
+    let plain: String = words.iter().map(|word| word.text.as_str()).collect();
     (plain.trim().into(), words)
 }
 
 pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
-    let normalized = text.contains('\r').then(|| text.replace("\r\n", "\n").replace('\r', "\n"));
-    let text = normalized.as_deref().unwrap_or(text);
     let mut lines = Vec::new();
     let mut times = Vec::new();
-    for line in text.trim_start_matches('\u{feff}').lines() {
+    // Splitting on either byte also covers CRLF; the empty pieces have no timestamp.
+    for line in text.trim_start_matches('\u{feff}').split(['\r', '\n']) {
         times.clear();
         let mut rest = line.trim();
         while let Some((stamp, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
@@ -152,11 +133,7 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
         let Some((&first_time, repeats)) = times.split_first() else {
             continue;
         };
-        let trimmed = rest.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (clean, base_words) = parse_inline_words(trimmed, first_time);
+        let (clean, base_words) = parse_inline_words(rest.trim(), first_time);
         if clean.is_empty() {
             continue;
         }
@@ -185,41 +162,57 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
     lines
 }
 
+/// End of `line` from its LRC timing, unless the duration is the last-line placeholder.
+fn timed_end(line: &LyricLine) -> Option<f32> {
+    (line.duration > 0.0 && line.duration < LAST_LINE_SENTINEL_DURATION - 0.5)
+        .then_some(line.time + line.duration)
+}
+
 fn finalize_inline_word_durations(lines: &mut [LyricLine]) {
     for line in lines {
+        let end = timed_end(line);
         if let Some(last) = line.words.last_mut()
             && last.duration <= 0.0
         {
-            let est = if line.duration > 0.0 && line.duration < LAST_LINE_SENTINEL_DURATION - 0.5 {
-                line.time + line.duration - last.time
-            } else {
-                last.text.chars().count() as f32 * 0.25
+            let est = match end {
+                Some(end) => end - last.time,
+                None => last.text.chars().count() as f32 * 0.25,
             };
             last.duration = est.clamp(0.15, 2.5);
         }
     }
 }
 
+/// Adds `text` as a translation of `primary`, skipping repeats.
+pub(crate) fn push_translation(translation: &mut String, primary: &str, text: &str) {
+    if text == primary || translation.split(" / ").any(|part| part == text) {
+        return;
+    }
+    if !translation.is_empty() {
+        translation.push_str(" / ");
+    }
+    translation.push_str(text);
+}
+
 fn normalize_timed_words(words: &[LyricWord]) -> Vec<DisplayWord<'_>> {
     let mut out: Vec<DisplayWord> = Vec::new();
+    // Parsers never emit empty words, so a whitespace-only word has a leading space
+    // and has already marked the gap before it is skipped.
     for word in words {
-        let has_leading = word.text.chars().next().is_some_and(char::is_whitespace);
-        let has_trailing = word.text.chars().last().is_some_and(char::is_whitespace);
-        let trimmed = word.text.trim();
-        if has_leading && let Some(prev) = out.last_mut() {
+        if word.text.starts_with(char::is_whitespace)
+            && let Some(prev) = out.last_mut()
+        {
             prev.space_after = true;
         }
+        let trimmed = word.text.trim();
         if trimmed.is_empty() {
-            if let Some(prev) = out.last_mut() {
-                prev.space_after = true;
-            }
             continue;
         }
         out.push(DisplayWord {
             time: word.time,
             duration: word.duration.max(0.05),
             text: trimmed,
-            space_after: has_trailing,
+            space_after: word.text.ends_with(char::is_whitespace),
         });
     }
     if let Some(last) = out.last_mut() {
@@ -240,12 +233,7 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
             return None;
         }
         let word_end = line.words.iter().map(|w| w.time + w.duration).fold(line.time, f32::max);
-        let line_end = if line.duration > 0.0 && line.duration < LAST_LINE_SENTINEL_DURATION - 0.5 {
-            line.time + line.duration
-        } else {
-            word_end
-        };
-        Some(word_end.max(line_end))
+        Some(word_end.max(timed_end(line).unwrap_or(word_end)))
     };
 
     for line in lines {
@@ -256,12 +244,7 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
         if let Some(last) = result.last_mut()
             && (line.time - last.time).abs() < SAME_TIMESTAMP_EPSILON
         {
-            if text != last.text && !last.translation.split(" / ").any(|part| part == text) {
-                if !last.translation.is_empty() {
-                    last.translation.push_str(" / ");
-                }
-                last.translation.push_str(text);
-            }
+            push_translation(&mut last.translation, last.text, text);
             if last.words.is_empty() && !line.words.is_empty() {
                 last.words = normalize_timed_words(&line.words);
                 *explicit_ends.last_mut().unwrap() = explicit_end_of(line);
@@ -274,11 +257,7 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
             end_time: 0.0,
             text,
             translation: String::new(),
-            words: if line.words.is_empty() {
-                Vec::new()
-            } else {
-                normalize_timed_words(&line.words)
-            },
+            words: normalize_timed_words(&line.words),
         });
     }
 

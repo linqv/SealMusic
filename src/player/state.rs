@@ -142,6 +142,7 @@ pub enum PlaybackEvent {
     Quit,
 }
 
+#[derive(Default)]
 pub struct Queue {
     order: Arc<[Arc<Track>]>,
     index_by_id: HashMap<TrackId, usize>,
@@ -151,26 +152,7 @@ pub struct Queue {
     playlist_projected: bool,
 }
 
-impl Default for Queue {
-    fn default() -> Self {
-        Self {
-            order: Arc::from([]),
-            index_by_id: HashMap::new(),
-            empty_tracks: HashSet::new(),
-            back: VecDeque::new(),
-            forward: VecDeque::new(),
-            playlist_projected: false,
-        }
-    }
-}
-
 impl Queue {
-    pub fn rebuild_shared(&mut self, tracks: Arc<[Arc<Track>]>) {
-        self.invalidate_playlist();
-        self.order = tracks;
-        self.reindex();
-    }
-
     pub fn rebuild(
         &mut self,
         mut tracks: Vec<Arc<Track>>,
@@ -188,11 +170,8 @@ impl Queue {
         self.reindex();
     }
     fn reindex(&mut self) {
-        self.index_by_id.clear();
-        self.index_by_id.reserve(self.order.len());
-        for (idx, track) in self.order.iter().enumerate() {
-            self.index_by_id.insert(track.id.clone(), idx);
-        }
+        self.index_by_id =
+            self.order.iter().enumerate().map(|(idx, track)| (track.id.clone(), idx)).collect();
         self.back.retain(|id| self.index_by_id.contains_key(id));
         self.forward.retain(|id| self.index_by_id.contains_key(id));
         self.empty_tracks.retain(|id| self.index_by_id.contains_key(id));

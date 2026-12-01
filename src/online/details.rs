@@ -80,10 +80,7 @@ async fn fetch_bytes(req: RequestBuilder, limit: usize) -> Option<Vec<u8>> {
 
 async fn fetch_text(req: RequestBuilder) -> Option<String> {
     let bytes = fetch_bytes(req, API_BODY_LIMIT).await?;
-    Some(match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn fetch_json(req: RequestBuilder) -> Option<Value> {
@@ -213,10 +210,6 @@ async fn fetch_details_parts(
 ) -> Option<TrackDetails> {
     let info = reference.info();
     let source = info["source"].as_str()?;
-    if !need_cover && !need_lyrics {
-        return None;
-    }
-
     let shared = OnceCell::<Option<Value>>::new();
     let (cover, lyrics) = tokio::join!(
         async {
@@ -245,9 +238,6 @@ async fn fetch_details_parts(
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if cleaned.is_empty() {
-        return None;
-    }
     BASE64_LENIENT.decode(&cleaned).ok()
 }
 
@@ -277,15 +267,9 @@ fn parse_time_ms(label: &str) -> Option<u64> {
     let (secs_str, frac_str) =
         rest.split_once('.').or_else(|| rest.split_once(':')).unwrap_or((rest, ""));
     let seconds = secs_str.parse::<u64>().ok()?;
-    let frac = if frac_str.is_empty() {
-        0
-    } else {
-        let mut padded = frac_str.chars().take(3).collect::<String>();
-        while padded.len() < 3 {
-            padded.push('0');
-        }
-        padded.parse::<u64>().ok()?
-    };
+    // Right-pad to milliseconds: "5" -> 500, "" -> 0.
+    let frac = frac_str.chars().chain(std::iter::repeat('0')).take(3).collect::<String>();
+    let frac = frac.parse::<u64>().ok()?;
     minutes.checked_mul(60_000)?.checked_add(seconds.checked_mul(1000)?)?.checked_add(frac)
 }
 
@@ -786,9 +770,6 @@ fn finish_kw_lines(
     allow_trailing_trans: bool,
     strip_word_tags: bool,
 ) -> Vec<LyricLine> {
-    if items.is_empty() {
-        return Vec::new();
-    }
     let (lrc, lrc_t) = sort_kw_lines(items, allow_trailing_trans);
     let primary = kw_lines_to_lyrics(lrc, strip_word_tags);
     if primary.is_empty() {
@@ -896,6 +877,16 @@ fn parse_timed_words(
 ) -> (slint::SharedString, Vec<LyricWord>) {
     let mut plain = String::with_capacity(body.len());
     let mut words = Vec::new();
+    let mut push_word = |(off, dur): (u64, u64), text: &str| {
+        let decoded = normalize(text);
+        if !decoded.is_empty() {
+            words.push(LyricWord {
+                time: (origin_ms.saturating_add(off)) as f32 / 1000.0,
+                duration: dur as f32 / 1000.0,
+                text: slint::SharedString::from(decoded.as_str()),
+            });
+        }
+    };
     let mut cur_timing: Option<(u64, u64)> = None;
     let mut cur_text = String::new();
     let mut rest = body;
@@ -903,59 +894,69 @@ fn parse_timed_words(
     while let Some(start) = rest.find(open) {
         let before = &rest[..start];
         let after = &rest[start + open.len_utf8()..];
+        plain.push_str(before);
+        cur_text.push_str(before);
         if let Some(end) = after.find(close) {
-            let tag = &after[..end];
-            let mut parts = tag.split(',');
+            let mut parts = after[..end].split(',');
             if let (Some(off), Some(dur), Some(third), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
                 && let (Ok(off_ms), Ok(dur_ms), Ok(_)) =
                     (off.parse::<u64>(), dur.parse::<u64>(), third.parse::<u64>())
             {
-                if !before.is_empty() {
-                    plain.push_str(before);
-                    cur_text.push_str(before);
+                // Text before the first tag belongs to no word.
+                if let Some(timing) = cur_timing.replace((off_ms, dur_ms)) {
+                    push_word(timing, &cur_text);
                 }
-                if let Some((w_off, w_dur)) = cur_timing.take() {
-                    let decoded = normalize(&std::mem::take(&mut cur_text));
-                    if !decoded.is_empty() {
-                        words.push(LyricWord {
-                            time: (origin_ms.saturating_add(w_off)) as f32 / 1000.0,
-                            duration: w_dur as f32 / 1000.0,
-                            text: slint::SharedString::from(decoded.as_str()),
-                        });
-                    }
-                } else {
-                    cur_text.clear();
-                }
-                cur_timing = Some((off_ms, dur_ms));
+                cur_text.clear();
                 rest = &after[end + close.len_utf8()..];
                 continue;
             }
         }
-        plain.push_str(before);
         plain.push(open);
-        cur_text.push_str(before);
         cur_text.push(open);
         rest = after;
     }
 
-    if !rest.is_empty() {
-        plain.push_str(rest);
-        cur_text.push_str(rest);
+    plain.push_str(rest);
+    cur_text.push_str(rest);
+    if let Some(timing) = cur_timing {
+        push_word(timing, &cur_text);
     }
-    if let Some((w_off, w_dur)) = cur_timing {
-        let decoded = normalize(&cur_text);
-        if !decoded.is_empty() {
-            words.push(LyricWord {
-                time: (origin_ms.saturating_add(w_off)) as f32 / 1000.0,
-                duration: w_dur as f32 / 1000.0,
-                text: slint::SharedString::from(decoded.as_str()),
-            });
-        }
-    }
-    words.shrink_to_fit();
     let cleaned = normalize(plain.trim());
     (slint::SharedString::from(cleaned.trim()), words)
+}
+
+/// Parses a `[start_ms,duration_ms]body` line, shared by Kugou KRC and NetEase YRC.
+/// KRC word offsets are relative to the line start; YRC word offsets are absolute.
+fn parse_timed_line(
+    line: &str,
+    delims: (char, char),
+    relative_words: bool,
+    normalize: fn(&str) -> String,
+) -> Option<(u64, LyricLine)> {
+    let (head, body) = line.strip_prefix('[')?.split_once(']')?;
+    let (start, dur) = head.split_once(',')?;
+    let (start_ms, dur_ms) = (start.parse::<u64>().ok()?, dur.parse::<u64>().ok()?);
+    let origin_ms = if relative_words {
+        start_ms
+    } else {
+        0
+    };
+    let (text, words) = parse_timed_words(body, delims, origin_ms, normalize);
+    let duration = if dur_ms > 0 {
+        dur_ms as f32 / 1000.0
+    } else {
+        100.0
+    };
+    Some((
+        start_ms,
+        LyricLine {
+            time: start_ms as f32 / 1000.0,
+            duration,
+            text,
+            words,
+        },
+    ))
 }
 
 fn decode_kg_krc_content(content_b64: &str) -> Vec<LyricLine> {
@@ -1006,34 +1007,10 @@ fn parse_kg_krc_text(raw: &str) -> Vec<LyricLine> {
 
     let mut primary_lines: Vec<LyricLine> = Vec::new();
     let mut trans_lines: Vec<LyricLine> = Vec::new();
-    let mut line_index = 0usize;
-
-    for line in text.lines() {
-        let Some((head, body)) = line.trim().strip_prefix('[').and_then(|s| s.split_once(']'))
-        else {
-            continue;
-        };
-        let Some((start_str, dur_str)) = head.split_once(',') else {
-            continue;
-        };
-        let (Ok(start_ms), Ok(dur_ms)) = (start_str.parse::<u64>(), dur_str.parse::<u64>()) else {
-            continue;
-        };
-        let start_secs = start_ms as f32 / 1000.0;
-        let dur_secs = if dur_ms > 0 {
-            dur_ms as f32 / 1000.0
-        } else {
-            100.0
-        };
-        let (cleaned, words) = parse_timed_words(body, ('<', '>'), start_ms, decode_html);
-        if !cleaned.is_empty() {
-            primary_lines.push(LyricLine {
-                time: start_secs,
-                duration: dur_secs,
-                text: cleaned,
-                words,
-            });
-        }
+    let timed = text
+        .lines()
+        .filter_map(|line| parse_timed_line(line.trim(), ('<', '>'), true, decode_html));
+    for (line_index, (_, line)) in timed.enumerate() {
         if let Some(rows) = &trans_rows
             && let Some(parts) = rows.get(line_index)
         {
@@ -1041,14 +1018,16 @@ fn parse_kg_krc_text(raw: &str) -> Vec<LyricLine> {
             let trimmed = joined.trim();
             if !trimmed.is_empty() {
                 trans_lines.push(LyricLine {
-                    time: start_secs,
-                    duration: dur_secs,
+                    time: line.time,
+                    duration: line.duration,
                     text: slint::SharedString::from(trimmed),
                     words: Vec::new(),
                 });
             }
         }
-        line_index += 1;
+        if !line.text.is_empty() {
+            primary_lines.push(line);
+        }
     }
 
     if primary_lines.is_empty() {
@@ -1258,9 +1237,6 @@ fn parse_wy_json_line(line: &str) -> Option<LyricLine> {
 
 fn parse_wy_lrc(raw: &str) -> Vec<LyricLine> {
     let normalized = normalize_lrc(raw);
-    if normalized.is_empty() {
-        return Vec::new();
-    }
     let credits: Vec<LyricLine> =
         normalized.lines().filter_map(|line| parse_wy_json_line(line.trim())).collect();
     let lrc = parse_lyrics(&normalized);
@@ -1269,31 +1245,6 @@ fn parse_wy_lrc(raw: &str) -> Vec<LyricLine> {
     } else {
         merge_timed_and_translations(credits, lrc)
     }
-}
-
-fn parse_yrc_line(line: &str) -> Option<(u64, LyricLine)> {
-    let (head, body) = line.strip_prefix('[').and_then(|s| s.split_once(']'))?;
-    let (start_str, dur_str) = head.split_once(',')?;
-    let (Ok(start_ms), Ok(dur_ms)) = (start_str.parse::<u64>(), dur_str.parse::<u64>()) else {
-        return None;
-    };
-    let (text, words) = parse_timed_words(body, ('(', ')'), 0, str::to_owned);
-    if text.is_empty() {
-        return None;
-    }
-    Some((
-        start_ms,
-        LyricLine {
-            time: start_ms as f32 / 1000.0,
-            duration: if dur_ms > 0 {
-                dur_ms as f32 / 1000.0
-            } else {
-                100.0
-            },
-            text,
-            words,
-        },
-    ))
 }
 
 fn align_translation_to_yrc(primary_ms: &[u64], trans_lines: &[LyricLine]) -> Vec<LyricLine> {
@@ -1328,7 +1279,10 @@ fn parse_wy_lyric_response(body: &Value) -> Vec<LyricLine> {
             let trimmed = line.trim();
             if let Some(credit) = parse_wy_json_line(trimmed) {
                 primary.push(credit);
-            } else if let Some(yrc_line) = parse_yrc_line(trimmed) {
+            } else if let Some(yrc_line) =
+                parse_timed_line(trimmed, ('(', ')'), false, str::to_owned)
+                    .filter(|(_, line)| !line.text.is_empty())
+            {
                 yrc_parsed.push(yrc_line);
             }
         }
@@ -1342,16 +1296,12 @@ fn parse_wy_lyric_response(body: &Value) -> Vec<LyricLine> {
             } else {
                 raw_tlrc
             };
-            let trans_lines = if !trans_source.is_empty() {
-                let parsed = parse_wy_lrc(trans_source);
-                let aligned = align_translation_to_yrc(&primary_ms, &parsed);
-                if aligned.is_empty() {
-                    parsed
-                } else {
-                    aligned
-                }
+            let parsed = parse_wy_lrc(trans_source);
+            let aligned = align_translation_to_yrc(&primary_ms, &parsed);
+            let trans_lines = if aligned.is_empty() {
+                parsed
             } else {
-                Vec::new()
+                aligned
             };
             return merge_timed_and_translations(primary, trans_lines);
         }

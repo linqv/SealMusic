@@ -337,43 +337,25 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
     }
     fn rebuild_order(&mut self) {
-        let current = self.state.track.as_ref().map(|t| &t.id);
-        if let Some(index) = self.cfg.playing_collection {
-            let mut tracks = self.sorted_collection(index);
-            tracks.retain(|track| match &track.origin {
-                crate::library::TrackOrigin::Local(path) => path.is_file(),
-                #[cfg(target_os = "linux")]
-                crate::library::TrackOrigin::Online(reference) => {
-                    reference.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
-                }
-            });
-            self.queue.rebuild(tracks, self.state.shuffle, current);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut online_playable = self.online.tracks.iter().filter(|t| {
-                matches!(
-                    &t.origin,
-                    crate::library::TrackOrigin::Online(r)
-                        if r.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
-                )
-            });
-            if let Some(first_online) = online_playable.next() {
-                let mut tracks =
-                    Vec::with_capacity(self.tracks.len() + 1 + online_playable.size_hint().0);
-                tracks.extend(self.tracks.iter().cloned());
-                tracks.push(first_online.clone());
-                tracks.extend(online_playable.cloned());
-                self.queue.rebuild(tracks, self.state.shuffle, current);
-                return;
+        let playable = |track: &Arc<Track>| match &track.origin {
+            crate::library::TrackOrigin::Local(path) => path.is_file(),
+            #[cfg(target_os = "linux")]
+            crate::library::TrackOrigin::Online(reference) => {
+                reference.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
             }
-        }
-        if self.state.shuffle {
-            self.queue.rebuild(self.tracks.to_vec(), true, current);
+        };
+        let tracks = if let Some(index) = self.cfg.playing_collection {
+            let mut tracks = self.sorted_collection(index);
+            tracks.retain(playable);
+            tracks
         } else {
-            self.queue.rebuild_shared(Arc::clone(&self.tracks));
-        }
+            let mut tracks = self.tracks.to_vec();
+            #[cfg(target_os = "linux")]
+            tracks.extend(self.online.tracks.iter().filter(|t| playable(t)).cloned());
+            tracks
+        };
+        let current = self.state.track.as_ref().map(|t| &t.id);
+        self.queue.rebuild(tracks, self.state.shuffle, current);
     }
     fn library_event(&mut self) {
         (self.publish)(Event::Library(
@@ -390,13 +372,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         (self.publish)(Event::Results(scan::search(&self.query, &self.tracks).into()));
     }
     fn clear_current_track(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            self.cancel_load();
-            self.online.drop_active_stream();
-        }
-        self.state.deferred = false;
-        self.clear_sink();
+        self.stop();
         self.state.track = None;
         self.state.duration = Duration::ZERO;
         self.state.audio_quality = None;
@@ -420,7 +396,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         };
         if let Some(track) = saved.or(first) {
             let resume = startup && self.cfg.current_song_path.as_deref() == track.local_path();
-            let position = if resume && self.cfg.progress > 0. {
+            let position = if resume {
                 Duration::try_from_secs_f32(self.cfg.progress).unwrap_or_default()
             } else {
                 Duration::ZERO
@@ -1126,7 +1102,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 return Ok(());
             }
             #[cfg(target_os = "linux")]
-            Cmd::ImportScript(path) => self.import_script(path),
+            Cmd::ImportScript(path) => self.load_script(path, None),
             #[cfg(target_os = "linux")]
             Cmd::SelectScript(id) => self.select_script(&id),
             #[cfg(target_os = "linux")]

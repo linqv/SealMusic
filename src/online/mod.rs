@@ -116,29 +116,16 @@ pub(crate) fn sanitize_log(msg: &str) -> String {
 }
 
 fn sha256_hex(input: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let digest = Sha256::digest(input);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    Sha256::digest(input).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// Both schemes start with an ASCII byte, so every match is a char boundary.
 fn find_http_scheme(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
-    bytes.windows(7).enumerate().find_map(|(i, w)| {
-        if !s.is_char_boundary(i) {
-            return None;
-        }
-        if w.eq_ignore_ascii_case(b"http://")
-            || bytes.get(i..i + 8).is_some_and(|w8| w8.eq_ignore_ascii_case(b"https://"))
-        {
-            Some(i)
-        } else {
-            None
-        }
+    (0..bytes.len()).find(|&i| {
+        let rest = &bytes[i..];
+        rest.get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"http://"))
+            || rest.get(..8).is_some_and(|w| w.eq_ignore_ascii_case(b"https://"))
     })
 }
 
@@ -353,8 +340,9 @@ impl OnlineTrack {
     }
 
     pub fn action(&self) -> Value {
+        // `_types` is stripped on construction and rebuilt here for the script.
         let mut info = self.info();
-        if info.is_object() && info.get("_types").is_none() {
+        if info.is_object() {
             let by_quality = info["types"]
                 .as_array()
                 .into_iter()
@@ -376,48 +364,36 @@ fn id_string(value: &Value) -> Option<String> {
 }
 
 pub(super) fn decode_html(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_owned();
-    }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        let mut decoded = None;
-        if let Some(semi) = after.find(';')
-            && semi > 0
-            && semi <= 12
-        {
-            let entity = &after[..semi];
-            let replacement = match entity {
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "nbsp" => Some(' '),
-                "amp" => Some('&'),
-                _ if let Some(num) = entity.strip_prefix('#') => {
-                    let code = if let Some(hex) =
-                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
-                    {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        num.parse::<u32>().ok()
+        rest = &rest[amp + 1..];
+        let decoded = rest.find(';').filter(|&semi| semi <= 12).and_then(|semi| {
+            let ch = match &rest[..semi] {
+                "quot" => '"',
+                "apos" => '\'',
+                "lt" => '<',
+                "gt" => '>',
+                "nbsp" => ' ',
+                "amp" => '&',
+                entity => {
+                    let num = entity.strip_prefix('#')?;
+                    let code = match num.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => num.parse().ok()?,
                     };
-                    code.and_then(char::from_u32)
+                    char::from_u32(code)?
                 }
-                _ => None,
             };
-            if let Some(ch) = replacement {
+            Some((ch, semi))
+        });
+        match decoded {
+            Some((ch, semi)) => {
                 out.push(ch);
-                rest = &after[semi + 1..];
-                decoded = Some(());
+                rest = &rest[semi + 1..];
             }
-        }
-        if decoded.is_none() {
-            out.push('&');
-            rest = after;
+            None => out.push('&'),
         }
     }
     out.push_str(rest);
@@ -448,10 +424,7 @@ impl Script {
     }
 
     pub async fn session(&self, alert: lx_probe::AlertHandler) -> Result<lx_probe::Session> {
-        let path = self.path()?;
-        let raw = tokio::task::spawn_blocking(move || read_script(&path))
-            .await
-            .map_err(|_| (OnlineIssue::ScriptFile, String::new()))??;
+        let raw = read_script(self.path()?).await?;
         Self::initialize(raw, alert).await
     }
 
@@ -475,24 +448,15 @@ impl Script {
     }
 
     pub fn summary(&self) -> String {
-        let version_and_author = ["version", "author"]
-            .iter()
-            .filter_map(|k| self.metadata.get(*k))
-            .filter(|v| !v.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let fields = |keys: [&'static str; 2]| {
+            keys.into_iter().filter_map(|k| self.metadata.get(k)).filter(|v| !v.is_empty()).cloned()
+        };
+        let version_and_author = fields(["version", "author"]).collect::<Vec<_>>().join(" · ");
         let mut lines = Vec::new();
         if !version_and_author.is_empty() {
             lines.push(version_and_author);
         }
-        lines.extend(
-            ["description", "homepage"]
-                .iter()
-                .filter_map(|k| self.metadata.get(*k))
-                .filter(|v| !v.is_empty())
-                .cloned(),
-        );
+        lines.extend(fields(["description", "homepage"]));
         lines.extend(
             self.platforms.iter().map(|(platform, qs)| format!("{platform} · {}", qs.join(", "))),
         );
@@ -511,11 +475,7 @@ impl Script {
             Some(script) => script.name().to_owned(),
             None => path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default().to_owned(),
         };
-        let raw =
-            tokio::task::spawn_blocking(move || read_script(&path)).await.map_err(|e| {
-                log::warn!("LX source read task failed: {e}");
-                (OnlineIssue::ScriptFile, String::new())
-            })??;
+        let raw = read_script(path).await?;
         let id = sha256_hex(raw.as_bytes());
         if saved.as_ref().is_some_and(|script| script.id != id) {
             log::warn!("Stored LX source content does not match its ID");
@@ -576,15 +536,22 @@ impl Script {
     }
 }
 
-fn read_script(path: &std::path::Path) -> Result<String> {
-    if !path.is_file() {
-        log::warn!("LX source path is not a regular file");
-        return Err((OnlineIssue::ScriptFile, String::new()));
-    }
-    lx_probe::read_input(path).map_err(|e| {
-        log::warn!("Could not read LX source: {e}");
-        (OnlineIssue::ScriptFile, String::new())
+async fn read_script(path: PathBuf) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        if !path.is_file() {
+            log::warn!("LX source path is not a regular file");
+            return Err((OnlineIssue::ScriptFile, String::new()));
+        }
+        lx_probe::read_input(&path).map_err(|e| {
+            log::warn!("Could not read LX source: {e}");
+            (OnlineIssue::ScriptFile, String::new())
+        })
     })
+    .await
+    .map_err(|e| {
+        log::warn!("LX source read task failed: {e}");
+        (OnlineIssue::ScriptFile, String::new())
+    })?
 }
 
 #[cfg(test)]

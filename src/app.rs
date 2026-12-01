@@ -17,7 +17,7 @@ use crate::{
     library::{
         Track, TrackId,
         lyrics::{LyricLine, group_for_display},
-        metadata::CoverImage,
+        metadata::{AmbientCovers, CoverImage},
     },
     player::{
         self,
@@ -146,7 +146,7 @@ const INACTIVE_CURSOR: LyricCursor = LyricCursor {
 
 fn wait_delay(pos: f32, next_ts: Option<f32>, max_ms: u64) -> Option<Duration> {
     next_ts.map(|ts| {
-        let wait_ms = ((f64::from(ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64;
+        let wait_ms = ((f64::from(ts) - f64::from(pos)) * 1000.0).round() as u64;
         Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, max_ms))
     })
 }
@@ -219,10 +219,10 @@ fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option
     }
 
     let dur = (w.end - w.start).max(0.001);
-    let steps = w.steps.max(1.0);
+    let steps = w.steps;
     let raw = ((pos - w.start) / dur).clamp(0.0, 1.0);
     let k = (raw * steps).round();
-    let word_progress = (k / steps).clamp(0.0, 1.0);
+    let word_progress = k / steps;
     let min_step_ts = pos + KARAOKE_MIN_TICK_MS as f32 / 1000.0;
     let step_ts = if k < steps {
         (w.start + dur * ((k + 0.5) / steps)).max(min_step_ts).min(w.end)
@@ -254,29 +254,21 @@ fn next_lyric_target(timeline: &[LineTiming], pos: f32) -> f32 {
 
 fn set_progress(playback: &PlaybackGlobal<'_>, pos: f32) {
     playback.set_progress(pos);
-    playback.set_progress_secs(pos.max(0.0).floor() as i32);
+    playback.set_progress_secs(pos as i32);
 }
 
 fn apply_karaoke_slices(display: &DisplayGlobal<'_>, timeline: &[LineTiming], cursor: LyricCursor) {
-    if cursor.line_index >= 0
-        && cursor.word_index >= 0
-        && let Some(line) = timeline.get(cursor.line_index as usize)
-        && let Some(karaoke) = &line.karaoke
-        && let Some((prefix, prefix_space, word, word_space, suffix)) =
-            karaoke.slices(cursor.word_index as usize)
-    {
-        display.set_active_karaoke_prefix(prefix.into());
-        display.set_active_karaoke_prefix_space(prefix_space);
-        display.set_active_karaoke_word(word.into());
-        display.set_active_karaoke_word_space(word_space);
-        display.set_active_karaoke_suffix(suffix.into());
-    } else if !display.get_active_karaoke_word().is_empty() {
-        display.set_active_karaoke_prefix(slint::SharedString::default());
-        display.set_active_karaoke_prefix_space(false);
-        display.set_active_karaoke_word(slint::SharedString::default());
-        display.set_active_karaoke_word_space(false);
-        display.set_active_karaoke_suffix(slint::SharedString::default());
-    }
+    let (prefix, prefix_space, word, word_space, suffix) = usize::try_from(cursor.line_index)
+        .ok()
+        .and_then(|li| timeline.get(li)?.karaoke.as_deref())
+        .zip(usize::try_from(cursor.word_index).ok())
+        .and_then(|(karaoke, wi)| karaoke.slices(wi))
+        .unwrap_or_default();
+    display.set_active_karaoke_prefix(prefix.into());
+    display.set_active_karaoke_prefix_space(prefix_space);
+    display.set_active_karaoke_word(word.into());
+    display.set_active_karaoke_word_space(word_space);
+    display.set_active_karaoke_suffix(suffix.into());
 }
 
 fn sync_active_lyric(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duration> {
@@ -290,9 +282,7 @@ fn sync_active_lyric(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duratio
     if line_changed || word_changed {
         apply_karaoke_slices(&display, &timeline, cursor);
     }
-    if (cursor.word_progress - display.get_active_word_progress()).abs() > f32::EPSILON {
-        display.set_active_word_progress(cursor.word_progress);
-    }
+    display.set_active_word_progress(cursor.word_progress);
     delay
 }
 
@@ -309,12 +299,10 @@ fn arm_lyric_timer(ui: &MainWindow, sync: &Rc<UiSync>, delay: Option<Duration>) 
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
     sync.lyric_timer.start(slint::TimerMode::SingleShot, delay, move || {
-        let Some(ui) = weak.upgrade() else {
-            sync_ref.lyric_timer.stop();
-            return;
-        };
-        let next = sync_active_lyric(&ui, &sync_ref, sync_ref.position_secs());
-        arm_lyric_timer(&ui, &sync_ref, next);
+        if let Some(ui) = weak.upgrade() {
+            let next = sync_active_lyric(&ui, &sync_ref, sync_ref.position_secs());
+            arm_lyric_timer(&ui, &sync_ref, next);
+        }
     });
 }
 
@@ -332,16 +320,9 @@ fn sync_timers(ui: &MainWindow, sync: &Rc<UiSync>, prefetched_delay: Option<Opti
             slint::TimerMode::Repeated,
             Duration::from_millis(PROGRESS_TICK_MS),
             move || {
-                let Some(ui) = weak.upgrade() else {
-                    sync_ref.progress_timer.stop();
-                    return;
-                };
-                if !ui.window().is_visible() || ui.global::<PlaybackGlobal>().get_paused() {
-                    sync_ref.progress_timer.stop();
-                    sync_ref.lyric_timer.stop();
-                    return;
-                }
-                if !ui.get_now_playing_sliding() {
+                if let Some(ui) = weak.upgrade()
+                    && !ui.get_now_playing_sliding()
+                {
                     set_progress(&ui.global::<PlaybackGlobal>(), sync_ref.position_secs());
                 }
             },
@@ -431,8 +412,8 @@ fn project_lyrics(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duration> 
             .words
             .iter()
             .map(|w| {
-                let steps = ((w.text.chars().count().max(1) * 8) as f32)
-                    .clamp(8.0, WORD_PROGRESS_MAX_STEPS);
+                let steps =
+                    ((w.text.chars().count() * 8) as f32).clamp(8.0, WORD_PROGRESS_MAX_STEPS);
                 WordSpan {
                     start: w.time,
                     end: (w.time + w.duration).max(w.time + 0.001),
@@ -461,11 +442,7 @@ fn project_lyrics(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duration> 
     *sync.timeline.borrow_mut() = Rc::from(times);
     sync.lyrics_projected.set(true);
     let delay = sync_active_lyric(ui, sync, pos);
-    ui.global::<DisplayGlobal>().set_lyrics(if lyrics.is_empty() {
-        slint::ModelRc::default()
-    } else {
-        slint::ModelRc::new(slint::VecModel::from(lyrics))
-    });
+    ui.global::<DisplayGlobal>().set_lyrics(slint::ModelRc::new(slint::VecModel::from(lyrics)));
     delay
 }
 
@@ -479,28 +456,28 @@ fn clear_lyrics_projection(ui: &MainWindow, sync: &UiSync) {
     display.set_active_lyric_index(-1);
     display.set_active_word_index(-1);
     display.set_active_word_progress(0.0);
-    display.set_active_karaoke_prefix(slint::SharedString::default());
-    display.set_active_karaoke_prefix_space(false);
-    display.set_active_karaoke_word(slint::SharedString::default());
-    display.set_active_karaoke_word_space(false);
-    display.set_active_karaoke_suffix(slint::SharedString::default());
+    apply_karaoke_slices(&display, &[], INACTIVE_CURSOR);
 }
 
-fn sync_lyrics_projection(
-    ui: &MainWindow,
-    sync: &UiSync,
-    pos: Option<f32>,
-) -> Option<Option<Duration>> {
-    if lyrics_should_project(ui) {
-        if !sync.lyrics_projected.get() {
-            let pos = pos.unwrap_or_else(|| sync.position_secs());
-            return Some(project_lyrics(ui, sync, pos));
-        }
-        None
-    } else {
+fn sync_lyrics_projection(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Option<Duration>> {
+    if !lyrics_should_project(ui) {
         clear_lyrics_projection(ui, sync);
         Some(None)
+    } else if !sync.lyrics_projected.get() {
+        Some(project_lyrics(ui, sync, pos))
+    } else {
+        None
     }
+}
+
+fn refresh_lyrics(ui: &MainWindow, sync: &Rc<UiSync>, pos: f32) {
+    let lyrics_visible = ui.get_lyrics_visible();
+    let delay = sync_lyrics_projection(ui, sync, pos)
+        .or_else(|| lyrics_visible.then(|| sync_active_lyric(ui, sync, pos)));
+    if lyrics_visible {
+        ui.invoke_follow_lyrics();
+    }
+    sync_timers(ui, sync, delay);
 }
 
 fn set_playlist_projection(ui: &MainWindow, controls: &Controls, visible: bool) {
@@ -510,14 +487,18 @@ fn set_playlist_projection(ui: &MainWindow, controls: &Controls, visible: bool) 
     controls.send(Cmd::SetPlaylistVisible(visible));
 }
 
-fn clear_hidden_details(ui: &MainWindow, sync: &UiSync) {
-    sync.window_hidden.set(true);
-    *sync.raw_lyrics.borrow_mut() = Arc::from([]);
-    let display = ui.global::<DisplayGlobal>();
-    display.set_album_image(slint::Image::default());
-    display.set_ambient_dark_image(slint::Image::default());
-    display.set_ambient_light_image(slint::Image::default());
-    display.set_has_ambient_image(false);
+fn set_cover_art(
+    display: &DisplayGlobal<'_>,
+    cover: Option<CoverImage>,
+    ambient: Option<AmbientCovers>,
+) {
+    display.set_album_image(cover.map(CoverImage::into_slint_image).unwrap_or_default());
+    display.set_has_ambient_image(ambient.is_some());
+    let (dark, light) = ambient
+        .map(|a| (slint::Image::from_rgb8(a.dark), slint::Image::from_rgb8(a.light)))
+        .unwrap_or_default();
+    display.set_ambient_dark_image(dark);
+    display.set_ambient_light_image(light);
 }
 
 fn show_window(ui: &MainWindow, sync: &Rc<UiSync>) {
@@ -536,12 +517,7 @@ fn show_window(ui: &MainWindow, sync: &Rc<UiSync>) {
     sync.theme.set_visible(true);
     let pos = sync.position_secs();
     set_progress(&ui.global::<PlaybackGlobal>(), pos);
-    let delay = sync_lyrics_projection(ui, sync, Some(pos))
-        .or_else(|| ui.get_lyrics_visible().then(|| sync_active_lyric(ui, sync, pos)));
-    if ui.get_lyrics_visible() {
-        ui.invoke_follow_lyrics();
-    }
-    sync_timers(ui, sync, delay);
+    refresh_lyrics(ui, sync, pos);
 }
 
 fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
@@ -594,18 +570,7 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
                 return;
             }
             if cover_changed {
-                display.set_album_image(
-                    details.cover.map(CoverImage::into_slint_image).unwrap_or_default(),
-                );
-                if let Some(ambient) = details.ambient {
-                    display.set_ambient_dark_image(slint::Image::from_rgb8(ambient.dark));
-                    display.set_ambient_light_image(slint::Image::from_rgb8(ambient.light));
-                    display.set_has_ambient_image(true);
-                } else {
-                    display.set_ambient_dark_image(slint::Image::default());
-                    display.set_ambient_light_image(slint::Image::default());
-                    display.set_has_ambient_image(false);
-                }
+                set_cover_art(&display, details.cover, details.ambient);
             }
             let delay = if let Some(lyrics) = lyrics {
                 *sync.raw_lyrics.borrow_mut() = lyrics;
@@ -849,7 +814,12 @@ thread_local! {
     static GUI_SYNC: RefCell<Option<Rc<UiSync>>> = const { RefCell::new(None) };
 }
 
-fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &Rc<UiSync>) {
+fn register_callbacks(
+    ui: &MainWindow,
+    tray: Option<&AppTray>,
+    can_run_hidden: Arc<AtomicBool>,
+    sync: &Rc<UiSync>,
+) {
     let controls = &sync.controls;
     macro_rules! on_cmd {
         ($target:expr, $method:ident, || $cmd:expr) => {{
@@ -879,15 +849,18 @@ fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &R
         Cmd::PlayCollectionTrack(i as usize, TrackId(id), via_lx)
     });
 
+    let playback = ui.global::<PlaybackGlobal>();
+    on_cmd!(playback, on_toggle_play, || Cmd::TogglePlayPause);
+    on_cmd!(playback, on_play_next, || Cmd::Next);
+    on_cmd!(playback, on_play_prev, || Cmd::Previous);
+    on_cmd!(playback, on_switch_mode, |m| Cmd::SetLoopMode(m.into()));
+    on_cmd!(playback, on_set_shuffle, |s| Cmd::SetShuffle(s));
+    on_cmd!(playback, on_change_volume, |v| Cmd::SetVolume(v));
+    playback.on_format_duration(|dura| format_clock(dura as u64, false));
+
     on_cmd!(ui, on_play, |t| Cmd::PlayTrack(TrackId(t.id)));
     on_cmd!(ui, on_play_playlist_track, |id| Cmd::PlayPlaylistTrack(TrackId(id)));
-    on_cmd!(ui, on_toggle_play, || Cmd::TogglePlayPause);
-    on_cmd!(ui, on_play_next, || Cmd::Next);
-    on_cmd!(ui, on_play_prev, || Cmd::Previous);
     on_cmd!(ui, on_seek_relative, |secs| Cmd::SeekRelative(i64::from(secs) * 1_000_000));
-    on_cmd!(ui, on_switch_mode, |m| Cmd::SetLoopMode(m.into()));
-    on_cmd!(ui, on_set_shuffle, |s| Cmd::SetShuffle(s));
-    on_cmd!(ui, on_change_volume, |v| Cmd::SetVolume(v));
     on_cmd!(ui, on_sort_song_list, |k, a| Cmd::Sort(k.into(), a));
 
     let tx = controls.clone();
@@ -924,11 +897,8 @@ fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &R
         let lx = ui.global::<OnlineGlobal>();
         lx.set_available(true);
         lx.on_is_blank(|q| q.trim().is_empty());
-        let tx = controls.clone();
-        lx.on_search_catalog(move |source, q, page| {
-            if page > 0 {
-                tx.send(Cmd::SearchCatalog(source.into(), q.into(), page as u32));
-            }
+        on_cmd!(lx, on_search_catalog, |source, q, page| {
+            Cmd::SearchCatalog(source.into(), q.into(), page as u32)
         });
         on_cmd!(lx, on_cancel_catalog, || Cmd::CancelCatalog);
         on_cmd!(lx, on_play_catalog, |id| Cmd::PlayCatalog(TrackId(id)));
@@ -946,6 +916,12 @@ fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &R
             }
             if let Some(path) = dialog.pick_file() {
                 tx.send(Cmd::ImportScript(path));
+            }
+        });
+        let tx = controls.clone();
+        ui.on_page_changed(move |page| {
+            if page != 1 {
+                tx.send(Cmd::AbortCatalogSearch);
             }
         });
     }
@@ -969,47 +945,26 @@ fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &R
     #[cfg(target_os = "linux")]
     {
         let weak = ui.as_weak();
-        ui.on_set_follow_system_theme(move |follow| {
+        ui.on_set_follow_system_theme(move || {
             if let Some(ui) = weak.upgrade() {
-                if follow {
-                    ui.invoke_follow_system_palette();
-                } else {
-                    ui.invoke_set_light_theme(ui.global::<DisplayGlobal>().get_light_ui());
-                }
+                ui.invoke_follow_system_palette();
             }
         });
     }
     #[cfg(not(target_os = "linux"))]
     {
         let sync_ref = Rc::clone(sync);
-        ui.on_set_follow_system_theme(move |follow| {
-            if follow {
-                sync_ref.theme.check_now();
-            }
-        });
+        ui.on_set_follow_system_theme(move || sync_ref.theme.check_now());
     }
-    #[cfg(target_os = "linux")]
-    let catalog_controls = controls.clone();
-    ui.on_page_changed(move |_page| {
-        #[cfg(target_os = "linux")]
-        if _page != 1 {
-            catalog_controls.send(Cmd::AbortCatalogSearch);
-        }
-    });
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
     ui.on_lyrics_visibility_changed(move || {
         if let Some(ui) = weak.upgrade() {
             let pos = sync_ref.position_secs();
-            let mut delay = sync_lyrics_projection(&ui, &sync_ref, Some(pos));
             if ui.get_lyrics_visible() {
                 set_progress(&ui.global::<PlaybackGlobal>(), pos);
-                if delay.is_none() {
-                    delay = Some(sync_active_lyric(&ui, &sync_ref, pos));
-                }
-                ui.invoke_follow_lyrics();
             }
-            sync_timers(&ui, &sync_ref, delay);
+            refresh_lyrics(&ui, &sync_ref, pos);
         }
     });
     let weak = ui.as_weak();
@@ -1027,7 +982,7 @@ fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &R
     let sync_ref = Rc::clone(sync);
     ui.on_now_playing_visibility_changed(move || {
         if let Some(ui) = weak.upgrade() {
-            let delay = sync_lyrics_projection(&ui, &sync_ref, None);
+            let delay = sync_lyrics_projection(&ui, &sync_ref, sync_ref.position_secs());
             sync_timers(&ui, &sync_ref, delay);
         }
     });
@@ -1063,36 +1018,30 @@ fn register_callbacks(ui: &MainWindow, can_run_hidden: Arc<AtomicBool>, sync: &R
         sync_ref.lyric_timer.stop();
         #[cfg(not(target_os = "linux"))]
         sync_ref.theme.set_visible(false);
-        let ui = weak.upgrade();
-        if let Some(ui) = &ui {
-            set_playlist_projection(ui, &sync_ref.controls, false);
-            clear_lyrics_projection(ui, &sync_ref);
+        let run_hidden = can_run_hidden.load(Ordering::Acquire);
+        if let Some(ui) = weak.upgrade() {
+            set_playlist_projection(&ui, &sync_ref.controls, false);
+            clear_lyrics_projection(&ui, &sync_ref);
+            if run_hidden {
+                sync_ref.window_hidden.set(true);
+                *sync_ref.raw_lyrics.borrow_mut() = Arc::from([]);
+                set_cover_art(&ui.global::<DisplayGlobal>(), None, None);
+            }
         }
-        if !can_run_hidden.load(Ordering::Acquire) {
+        if !run_hidden {
             let _ = slint::quit_event_loop();
-        } else if let Some(ui) = &ui {
-            clear_hidden_details(ui, &sync_ref);
         }
         slint::CloseRequestResponse::HideWindow
     });
-
-    ui.on_format_duration(|dura| format_clock(dura.max(0.0) as u64, false));
     ui.on_open_url_in_browser(|url| {
         if let Err(err) = open::that(&url) {
             log::warn!("Could not open browser: {}", err.kind());
         }
     });
-}
 
-fn register_tray(ui: &MainWindow, tray: &AppTray, sync: &Rc<UiSync>) {
-    let controls = &sync.controls;
-    macro_rules! on_cmd {
-        ($method:ident, $cmd:expr) => {{
-            let tx = controls.clone();
-            tray.$method(move || tx.send($cmd));
-        }};
-    }
-
+    let Some(tray) = tray else {
+        return;
+    };
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
     tray.on_show_window(move || {
@@ -1100,10 +1049,10 @@ fn register_tray(ui: &MainWindow, tray: &AppTray, sync: &Rc<UiSync>) {
             show_window(&ui, &sync_ref);
         }
     });
-    on_cmd!(on_toggle_play, Cmd::TogglePlayPause);
-    on_cmd!(on_stop, Cmd::Stop);
-    on_cmd!(on_next, Cmd::Next);
-    on_cmd!(on_previous, Cmd::Previous);
+    on_cmd!(tray, on_toggle_play, || Cmd::TogglePlayPause);
+    on_cmd!(tray, on_stop, || Cmd::Stop);
+    on_cmd!(tray, on_next, || Cmd::Next);
+    on_cmd!(tray, on_previous, || Cmd::Previous);
     let tx = controls.clone();
     let weak = ui.as_weak();
     tray.on_rescan_songs(move || {
@@ -1196,10 +1145,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         theme: ThemeWatcher::start(ui.as_weak(), cfg.follow_system_theme),
     });
     GUI_SYNC.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&sync)));
-    register_callbacks(&ui, can_run_hidden.clone(), &sync);
-    if let Some(tray) = &tray {
-        register_tray(&ui, tray, &sync);
-    }
+    register_callbacks(&ui, tray.as_ref(), can_run_hidden.clone(), &sync);
     #[cfg(target_os = "linux")]
     let (desktop, service) =
         crate::integrations::mpris::start(controls.clone(), shared.clone(), can_run_hidden);
@@ -1240,8 +1186,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if service.join().is_err() {
         log::warn!("MPRIS worker failed");
     }
-    sync.progress_timer.stop();
-    sync.lyric_timer.stop();
     #[cfg(not(target_os = "linux"))]
     sync.theme.stop();
     GUI_SYNC.with(|cell| cell.borrow_mut().take());
@@ -1254,10 +1198,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     cfg.gallery_viewport_y = display.get_gallery_viewport_y();
     #[cfg(target_os = "linux")]
     {
-        let source: String = ui.global::<OnlineGlobal>().get_search_source().into();
-        if crate::online::is_search_source(&source) {
-            cfg.online_search_source = source;
-        }
+        cfg.online_search_source = ui.global::<OnlineGlobal>().get_search_source().into();
     }
     cfg.save()?;
     run?;

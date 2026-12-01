@@ -99,17 +99,13 @@ impl Collections {
         }
     }
 
+    /// `library` holds scanned local tracks, whose ids never collide with online ones.
     pub fn deduplicate_local(&mut self, library: &[Arc<Track>]) {
-        if library.is_empty() {
-            return;
-        }
         let by_id: std::collections::HashMap<&super::TrackId, &Arc<Track>> =
             library.iter().map(|track| (&track.id, track)).collect();
         for list in std::iter::once(&mut self.likes).chain(&mut self.custom) {
             for entry in &mut list.tracks {
-                if entry.local_path().is_some()
-                    && let Some(shared) = by_id.get(&entry.id)
-                {
+                if let Some(shared) = by_id.get(&entry.id) {
                     *entry = Arc::clone(shared);
                 }
             }

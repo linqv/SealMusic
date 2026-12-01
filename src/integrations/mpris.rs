@@ -20,7 +20,7 @@ use mpris_server::{
 use serde::Serialize;
 
 use crate::{
-    library::{self, Track, metadata::CoverSource},
+    library::{self, Track, lyrics::push_translation, metadata::CoverSource},
     player::{
         command::{Controls, PlayerCommand as Cmd},
         state::{LoopMode, PlaybackState, SharedState, Status},
@@ -51,10 +51,6 @@ fn encode_synced_lyrics(
     track_id: &library::TrackId,
     lines: &[library::lyrics::LyricLine],
 ) -> Option<String> {
-    if track_id.0.is_empty() || lines.is_empty() {
-        return None;
-    }
-
     let mut entries: Vec<(u64, &str)> = lines
         .iter()
         .filter_map(|line| {
@@ -76,48 +72,43 @@ fn encode_synced_lyrics(
         if let Some(last) = merged.last_mut()
             && last.time == ms
         {
-            if text == last.text || last.translation.split(" / ").any(|part| part == text) {
-                continue;
-            }
-            if !last.translation.is_empty() {
-                last.translation.push_str(" / ");
-            }
-            last.translation.push_str(text);
-        } else {
-            if merged.len() >= MAX_SYNCED_LYRIC_LINES {
-                break;
-            }
+            push_translation(&mut last.translation, last.text, text);
+        } else if merged.len() < MAX_SYNCED_LYRIC_LINES {
             merged.push(SyncedLyric {
                 time: ms,
                 text,
                 translation: String::new(),
             });
+        } else {
+            break;
         }
     }
 
-    let serialize = |slice: &[SyncedLyric<'_>]| {
+    // `None` when the first `count` lines exceed the byte budget.
+    let serialize = |count: usize| {
         serde_json::to_string(&SyncedLyricsPayload {
             version: 1,
             track_id: track_id.as_str(),
-            lines: slice,
+            lines: &merged[..count],
         })
         .ok()
+        .filter(|json| json.len() <= MAX_SYNCED_LYRIC_BYTES)
     };
-    let json = serialize(&merged)?;
-    if json.len() <= MAX_SYNCED_LYRIC_BYTES {
+    if let Some(json) = serialize(merged.len()) {
         return Some(json);
     }
 
+    // Binary search for the longest prefix that fits.
     let (mut lo, mut hi) = (0usize, merged.len());
     let mut best = None;
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        match serialize(&merged[..mid]) {
-            Some(candidate) if candidate.len() <= MAX_SYNCED_LYRIC_BYTES => {
+        match serialize(mid) {
+            Some(candidate) => {
                 best = Some(candidate);
                 lo = mid;
             }
-            _ => hi = mid - 1,
+            None => hi = mid - 1,
         }
     }
     best
@@ -152,22 +143,15 @@ fn cache_cover(cover: &CoverSource) -> std::io::Result<tempfile::TempPath> {
     Ok(file.into_temp_path())
 }
 
-fn same_opt_arc<T: ?Sized + PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 fn metadata_changed(old: &PlaybackState, new: &PlaybackState) -> bool {
-    !same_opt_arc(&old.track, &new.track)
+    old.track != new.track
         || old.duration != new.duration
         || old.cover_source != new.cover_source
         || lyrics_changed(old, new)
 }
 
 fn lyrics_changed(old: &PlaybackState, new: &PlaybackState) -> bool {
+    // `LyricLine` is not `Eq`, so `Arc`'s `==` would always compare every line.
     !Arc::ptr_eq(&old.lyrics, &new.lyrics) && old.lyrics != new.lyrics
 }
 
@@ -181,9 +165,6 @@ struct CachedMetadata {
 
 impl CachedMetadata {
     fn project(&mut self, state: Arc<PlaybackState>) -> Metadata {
-        if Arc::ptr_eq(&self.state, &state) {
-            return self.value.clone();
-        }
         if metadata_changed(&self.state, &state) {
             let track_changed = self.state.track.as_ref().map(|track| &track.id)
                 != state.track.as_ref().map(|track| &track.id);
@@ -221,13 +202,6 @@ struct Desktop {
     metadata_cache: Mutex<CachedMetadata>,
 }
 impl Desktop {
-    fn new(controls: Controls, state: SharedState) -> Self {
-        Self {
-            controls,
-            state,
-            metadata_cache: Mutex::new(CachedMetadata::default()),
-        }
-    }
     async fn send(&self, cmd: Cmd) -> fdo::Result<()> {
         self.controls.execute(cmd).await.map_err(fdo::Error::Failed)
     }
@@ -473,7 +447,12 @@ pub fn start(
 ) -> (mpsc::Sender<Option<Duration>>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<Option<Duration>>();
     let handle = thread::spawn(move || {
-        let server = match block_on(Server::new(crate::APP_ID, Desktop::new(controls, state))) {
+        let desktop = Desktop {
+            controls,
+            state,
+            metadata_cache: Mutex::default(),
+        };
+        let server = match block_on(Server::new(crate::APP_ID, desktop)) {
             Ok(s) => s,
             Err(e) => {
                 // The Linux tray also needs a session bus. Avoid hiding an unreachable window.
@@ -553,7 +532,6 @@ mod tests {
         use crate::library::lyrics::LyricLine;
 
         let track_id = library::TrackId("/dev/sealmusic/track/local_abcd".into());
-        assert!(encode_synced_lyrics(&library::TrackId("".into()), &[]).is_none());
         assert!(encode_synced_lyrics(&track_id, &[]).is_none());
 
         let lines = vec![

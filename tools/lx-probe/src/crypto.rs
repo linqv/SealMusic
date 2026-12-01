@@ -104,31 +104,28 @@ const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b
 /// PKCS#1 RSA encryption OID `1.2.840.113549.1.1.1`.
 const RSA_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 
-/// Compute RFC 1321 MD5 digest.
-pub fn md5(data: &[u8]) -> [u8; 16] {
-    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+/// Feed `data` plus MD5/SHA-1 padding, ending in the encoded bit length, to `compress`.
+fn for_each_padded_block(data: &[u8], bit_len: [u8; 8], mut compress: impl FnMut(&[u8; 64])) {
     let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        md5_compress(&mut state, block);
-    }
+    blocks.iter().for_each(&mut compress);
 
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
-    let total_blocks = if rem.len() < 56 {
-        1
+    let tail_len = if rem.len() < 56 {
+        64
     } else {
-        2
+        128
     };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let len_offset = total_blocks * 64 - 8;
-    tail[len_offset..len_offset + 8].copy_from_slice(&bit_len.to_le_bytes());
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len);
+    tail[..tail_len].as_chunks::<64>().0.iter().for_each(compress);
+}
 
-    let (tail_blocks, _) = tail.as_chunks::<64>();
-    md5_compress(&mut state, &tail_blocks[0]);
-    if total_blocks == 2 {
-        md5_compress(&mut state, &tail_blocks[1]);
-    }
+/// Compute RFC 1321 MD5 digest.
+pub fn md5(data: &[u8]) -> [u8; 16] {
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    for_each_padded_block(data, bit_len.to_le_bytes(), |block| md5_compress(&mut state, block));
 
     let mut out = [0u8; 16];
     for (i, word) in state.iter().enumerate() {
@@ -139,13 +136,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
 
 /// Compute lowercase 32-character hexadecimal MD5 digest.
 pub fn md5_hex(data: &[u8]) -> String {
-    let digest = md5(data);
-    let mut out = String::with_capacity(32);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    md5(data).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
@@ -178,28 +169,8 @@ fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
 /// Compute FIPS 180-4 SHA-1 digest.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        sha1_compress(&mut state, block);
-    }
-
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total_blocks = if rem.len() < 56 {
-        1
-    } else {
-        2
-    };
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let len_offset = total_blocks * 64 - 8;
-    tail[len_offset..len_offset + 8].copy_from_slice(&bit_len.to_be_bytes());
-
-    let (tail_blocks, _) = tail.as_chunks::<64>();
-    sha1_compress(&mut state, &tail_blocks[0]);
-    if total_blocks == 2 {
-        sha1_compress(&mut state, &tail_blocks[1]);
-    }
+    for_each_padded_block(data, bit_len.to_be_bytes(), |block| sha1_compress(&mut state, block));
 
     let mut out = [0u8; 20];
     for (i, word) in state.iter().enumerate() {
@@ -254,21 +225,15 @@ pub enum AesMode {
 
 impl AesMode {
     pub fn parse(mode: &str) -> Result<Self, &'static str> {
-        if mode.eq_ignore_ascii_case("aes-128-cbc") {
-            Ok(Self::Aes128Cbc)
-        } else if mode.eq_ignore_ascii_case("aes-192-cbc") {
-            Ok(Self::Aes192Cbc)
-        } else if mode.eq_ignore_ascii_case("aes-256-cbc") {
-            Ok(Self::Aes256Cbc)
-        } else if mode.eq_ignore_ascii_case("aes-128-ecb") {
-            Ok(Self::Aes128Ecb)
-        } else if mode.eq_ignore_ascii_case("aes-192-ecb") {
-            Ok(Self::Aes192Ecb)
-        } else if mode.eq_ignore_ascii_case("aes-256-ecb") {
-            Ok(Self::Aes256Ecb)
-        } else {
-            Err("unsupported AES mode")
-        }
+        Ok(match mode.to_ascii_lowercase().as_str() {
+            "aes-128-cbc" => Self::Aes128Cbc,
+            "aes-192-cbc" => Self::Aes192Cbc,
+            "aes-256-cbc" => Self::Aes256Cbc,
+            "aes-128-ecb" => Self::Aes128Ecb,
+            "aes-192-ecb" => Self::Aes192Ecb,
+            "aes-256-ecb" => Self::Aes256Ecb,
+            _ => return Err("unsupported AES mode"),
+        })
     }
 
     pub const fn key_len(self) -> usize {
@@ -309,34 +274,17 @@ pub fn aes_encrypt(
     let nr = mode.rounds();
     let round_keys = aes_expand_key(key, nr);
     let pad = 16 - (input.len() % 16);
-    let mut output = Vec::with_capacity(input.len() + pad);
-    let mut prev = [0u8; 16];
+    let mut output = [input, &[pad as u8; 16][..pad]].concat();
     let is_cbc = mode.iv_len() == 16;
-    if is_cbc {
-        prev.copy_from_slice(iv);
-    }
-
-    let (blocks, rem) = input.as_chunks::<16>();
-    for &chunk in blocks {
-        let mut block = chunk;
+    // ECB has an empty IV and never reads `prev`.
+    let mut prev: [u8; 16] = iv.try_into().unwrap_or_default();
+    for block in output.as_chunks_mut::<16>().0 {
         if is_cbc {
-            xor_block(&mut block, &prev);
+            xor_block(block, &prev);
         }
-        aes_encrypt_block(&mut block, &round_keys, nr);
-        if is_cbc {
-            prev = block;
-        }
-        output.extend_from_slice(&block);
+        aes_encrypt_block(block, &round_keys, nr);
+        prev = *block;
     }
-
-    let mut final_block = [pad as u8; 16];
-    final_block[..rem.len()].copy_from_slice(rem);
-    if is_cbc {
-        xor_block(&mut final_block, &prev);
-    }
-    aes_encrypt_block(&mut final_block, &round_keys, nr);
-    output.extend_from_slice(&final_block);
-
     Ok(output)
 }
 
@@ -440,9 +388,7 @@ fn aes_encrypt_block(state: &mut [u8; 16], round_keys: &[u32; 60], nr: usize) {
 /// Fill a new buffer of length `len` using the OS CSPRNG.
 pub fn random_bytes(len: usize) -> Result<Vec<u8>, &'static str> {
     let mut output = vec![0u8; len];
-    if !output.is_empty() {
-        getrandom::fill(&mut output).map_err(|_| "random byte generation failed")?;
-    }
+    getrandom::fill(&mut output).map_err(|_| "random byte generation failed")?;
     Ok(output)
 }
 
@@ -594,13 +540,8 @@ impl U1024 {
     }
 
     fn cmp(&self, other: &Self) -> Ordering {
-        for i in (0..16).rev() {
-            match self.0[i].cmp(&other.0[i]) {
-                Ordering::Equal => continue,
-                ord => return ord,
-            }
-        }
-        Ordering::Equal
+        // Most significant limb first.
+        self.0.iter().rev().cmp(other.0.iter().rev())
     }
 
     fn add_carrying(&self, other: &Self) -> (Self, bool) {
