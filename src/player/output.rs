@@ -1,4 +1,6 @@
-use std::time::Duration;
+#[cfg(test)]
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use rodio::{
     DeviceSinkBuilder, MixerDeviceSink,
@@ -19,9 +21,12 @@ pub(super) struct Output {
     generation: u64,
     active: Option<Active>,
     retry_attempt: usize,
+    retry: Option<(u64, Instant)>,
     default_config_for: Option<Format>,
     #[cfg(test)]
     test_mixer: Option<Mixer>,
+    #[cfg(test)]
+    test_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     #[cfg(test)]
     pub(super) fail_open: bool,
 }
@@ -44,6 +49,15 @@ impl Output {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn simulated_with_gate(mixer: Mixer, gate: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        Self {
+            test_mixer: Some(mixer),
+            test_gate: Some(gate),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -59,13 +73,26 @@ impl Output {
 
     pub(super) fn reset_retries(&mut self) {
         self.retry_attempt = 0;
+        self.retry = None;
     }
 
-    pub(super) fn next_retry(&mut self) -> Option<Duration> {
+    pub(super) fn schedule_retry(&mut self) -> bool {
         const DELAYS_MS: [u64; 3] = [150, 350, 700];
-        let delay = *DELAYS_MS.get(self.retry_attempt)?;
+        let Some(&delay) = DELAYS_MS.get(self.retry_attempt) else {
+            self.retry = None;
+            return false;
+        };
         self.retry_attempt += 1;
-        Some(Duration::from_millis(delay))
+        self.retry = Some((self.generation, Instant::now() + Duration::from_millis(delay)));
+        true
+    }
+
+    pub(super) fn pending_retry(&self) -> Option<(u64, Instant)> {
+        self.retry
+    }
+
+    pub(super) fn take_retry(&mut self) -> Option<u64> {
+        self.retry.take().map(|(generation, _)| generation)
     }
 
     pub(super) fn stream_failed(&mut self, kind: ErrorKind) {
@@ -80,6 +107,12 @@ impl Output {
     pub(super) fn close(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.active = None;
+        self.retry = None;
+        #[cfg(test)]
+        if let Some(gate) = &self.test_gate {
+            *gate.0.lock().unwrap() = false;
+            gate.1.notify_all();
+        }
     }
 
     pub(super) fn mixer(
@@ -106,6 +139,10 @@ impl Output {
                     drain: Duration::ZERO,
                     _sink: None,
                 });
+                if let Some(gate) = &self.test_gate {
+                    *gate.0.lock().unwrap() = true;
+                    gate.1.notify_all();
+                }
             }
             if self.active.is_none() {
                 let sink = open(format, !use_default, &mut self.generation, tx)?;
@@ -260,12 +297,12 @@ mod tests {
 
         // First failure retries native configuration; second failure falls back to default.
         output.stream_failed(ErrorKind::StreamInvalidated);
-        assert!(output.next_retry().is_some());
+        assert!(output.schedule_retry());
         output.mixer(format_b, &tx).unwrap();
         assert!(!output.used_default_fallback());
 
         output.stream_failed(ErrorKind::StreamInvalidated);
-        assert!(output.next_retry().is_some());
+        assert!(output.schedule_retry());
         output.mixer(format_b, &tx).unwrap();
         assert!(output.used_default_fallback());
     }

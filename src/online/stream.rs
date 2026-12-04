@@ -1,9 +1,14 @@
 //! One anonymous cache supports a forward-only decoder while the response arrives and
 //! a random-access decoder once EOF and the byte limit have both been verified.
+#[cfg(not(any(unix, windows)))]
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::FileExt,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -35,9 +40,146 @@ struct Progress {
 }
 
 struct Cache {
+    #[cfg(any(unix, windows))]
     file: File,
+    #[cfg(not(any(unix, windows)))]
+    file: Mutex<File>,
     progress: Mutex<Progress>,
     changed: Condvar,
+}
+
+impl Cache {
+    fn new(file: File) -> Self {
+        Self {
+            #[cfg(any(unix, windows))]
+            file,
+            #[cfg(not(any(unix, windows)))]
+            file: Mutex::new(file),
+            progress: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            self.file.read_at(buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            self.file.seek_read(buf, offset)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut file = self.file.lock().unwrap();
+            file.seek(SeekFrom::Start(offset))?;
+            file.read(buf)
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.file.read_exact_at(buf, offset)
+    }
+
+    #[cfg(not(unix))]
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.file.write_all_at(buf, offset)
+    }
+
+    #[cfg(not(unix))]
+    fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            let written = {
+                #[cfg(windows)]
+                {
+                    self.file.seek_write(buf, offset)
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut file = self.file.lock().unwrap();
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.write(buf)
+                }
+            };
+            match written {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+struct CacheReader {
+    cache: Arc<Cache>,
+    offset: u64,
+    len: u64,
+}
+
+impl Read for CacheReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.offset);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let count = remaining.min(buf.len() as u64) as usize;
+        let n = self.cache.read_at(&mut buf[..count], self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for CacheReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => {
+                self.offset = n;
+                return Ok(n);
+            }
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.offset) + i128::from(delta),
+        };
+        let next = u64::try_from(target).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+        self.offset = next;
+        Ok(next)
+    }
 }
 
 struct Reader {
@@ -62,7 +204,7 @@ impl Read for Reader {
         }
         let count = state.written.saturating_sub(self.offset).min(buf.len() as u64) as usize;
         drop(state);
-        let n = self.cache.file.read_at(&mut buf[..count], self.offset)?;
+        let n = self.cache.read_at(&mut buf[..count], self.offset)?;
         self.offset += n as u64;
         Ok(n)
     }
@@ -78,24 +220,27 @@ impl Seek for Reader {
 }
 
 impl Cache {
-    fn open_file(&self, context: &str) -> Option<File> {
-        let mut file = match self.file.try_clone() {
-            Ok(f) => f,
-            Err(e) => {
-                log::warn!("Media tempfile clone error ({context}): {e}");
-                return None;
-            }
-        };
-        if let Err(e) = file.seek(SeekFrom::Start(0)) {
-            log::warn!("Media tempfile rewind error ({context}): {e}");
-            return None;
+    fn reader(self: &Arc<Self>) -> CacheReader {
+        let len = self.progress.lock().unwrap().written;
+        CacheReader {
+            cache: Arc::clone(self),
+            offset: 0,
+            len,
         }
-        Some(file)
     }
 
-    fn open_file_decoder(&self, context: &str) -> Option<Decoder<io::BufReader<File>>> {
-        let file = self.open_file(context)?;
-        match Decoder::try_from(file) {
+    fn open_file_decoder(
+        self: &Arc<Self>,
+        context: &str,
+    ) -> Option<Decoder<io::BufReader<CacheReader>>> {
+        let reader = self.reader();
+        let len = reader.len;
+        match Decoder::builder()
+            .with_data(io::BufReader::new(reader))
+            .with_byte_len(len)
+            .with_seekable(true)
+            .build()
+        {
             Ok(d) => Some(d),
             Err(e) => {
                 log::warn!("Audio decode failed ({context}): {e}");
@@ -104,11 +249,8 @@ impl Cache {
         }
     }
 
-    fn probe_complete_file(&self, context: &str) {
-        let mut embedded = self
-            .open_file(context)
-            .map(|file| metadata::read_details_from_reader(io::BufReader::new(file)))
-            .unwrap_or_default();
+    fn probe_complete_file(self: &Arc<Self>, context: &str) {
+        let mut embedded = metadata::read_details_from_reader(self.reader());
         let audio_quality = embedded.audio_quality.take();
         let embedded =
             (embedded.cover.is_some() || !embedded.lyrics.is_empty()).then_some(embedded);
@@ -257,7 +399,7 @@ async fn receive(
             log::warn!("Media download exceeded limit ({context})");
             return Err((OnlineIssue::Transfer, "256 MiB".into()));
         }
-        if let Err(e) = cache.file.write_all_at(&chunk, written) {
+        if let Err(e) = cache.write_all_at(&chunk, written) {
             log::warn!("Media tempfile write error ({context}): {e}");
             return Err(transfer());
         }
@@ -279,14 +421,10 @@ pub(super) async fn download_and_decode(
         log::warn!("Media response Content-Length exceeds limit ({context})");
         return Err((OnlineIssue::Transfer, "256 MiB".into()));
     }
-    let cache = Arc::new(Cache {
-        file: tempfile::tempfile().map_err(|e| {
-            log::warn!("Could not create media tempfile ({context}): {e}");
-            (OnlineIssue::Transfer, context.to_owned())
-        })?,
-        progress: Mutex::default(),
-        changed: Condvar::new(),
-    });
+    let cache = Arc::new(Cache::new(tempfile::tempfile().map_err(|e| {
+        log::warn!("Could not create media tempfile ({context}): {e}");
+        (OnlineIssue::Transfer, context.to_owned())
+    })?));
     let dest = cache.clone();
     let label = context.to_owned();
     let download = tokio::spawn(async move {
@@ -332,7 +470,7 @@ pub(super) async fn download_and_decode(
         .or_else(|| {
             let written = cache.progress.lock().unwrap().written;
             let mut header = vec![0u8; written.min(64 * 1024) as usize];
-            if cache.file.read_exact_at(&mut header, 0).is_err() {
+            if cache.read_exact_at(&mut header, 0).is_err() {
                 header.clear();
             }
             metadata::probe_header_quality(&header, fallback_sr)

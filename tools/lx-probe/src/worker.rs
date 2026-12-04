@@ -1,7 +1,10 @@
 use std::{
-    cell::Cell,
     io::{self, BufRead, Read, Write},
-    rc::Rc,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -92,7 +95,77 @@ fn emit(frame: String) -> rquickjs::Result<()> {
     writeln!(io::stdout().lock(), "{frame}").map_err(|_| js_error("closed IPC channel"))
 }
 
-fn drive<'js>(ctx: Ctx<'js>, deadline: &Cell<Instant>) -> Result<()> {
+const TURN_TIMEOUT: Duration = Duration::from_secs(2);
+const WATCHDOG_STACK_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct WatchdogState {
+    armed_until: Option<Instant>,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct Deadline {
+    expired: AtomicBool,
+    state: Mutex<WatchdogState>,
+    cv: Condvar,
+}
+
+impl Deadline {
+    fn arm(&self) {
+        self.expired.store(false, Ordering::Release);
+        let mut state = self.state.lock().unwrap();
+        state.armed_until = Some(Instant::now() + TURN_TIMEOUT);
+        self.cv.notify_one();
+    }
+
+    fn disarm(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.armed_until = None;
+        self.cv.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.armed_until = None;
+        state.shutdown = true;
+        self.cv.notify_one();
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::Relaxed)
+    }
+
+    fn watch(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !state.shutdown {
+            let Some(until) = state.armed_until else {
+                state = self.cv.wait(state).unwrap();
+                continue;
+            };
+            match until.checked_duration_since(Instant::now()) {
+                None => {
+                    state.armed_until = None;
+                    self.expired.store(true, Ordering::Release);
+                }
+                Some(rem) => {
+                    let (next, _) = self.cv.wait_timeout(state, rem).unwrap();
+                    state = next;
+                }
+            }
+        }
+    }
+}
+
+struct TurnGuard<'a>(&'a Deadline);
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.disarm();
+    }
+}
+
+fn drive<'js>(ctx: Ctx<'js>, deadline: &Deadline) -> Result<()> {
     let install: Function = ctx.eval(include_str!("bridge.js"))?;
     let dispatch: Function = install.call((
         Function::new(ctx.clone(), emit)?,
@@ -110,7 +183,8 @@ fn drive<'js>(ctx: Ctx<'js>, deadline: &Cell<Instant>) -> Result<()> {
             return Ok(());
         }
         ensure!(size <= FRAME_LIMIT + 1 && frame.ends_with('\n'), "invalid IPC frame");
-        deadline.set(Instant::now() + Duration::from_secs(2));
+        deadline.arm();
+        let _guard = TurnGuard(deadline);
         let msg: Object = ctx.json_parse(frame.as_bytes())?.get()?;
         let event: String = msg.get("event")?;
         if event != "callback" {
@@ -122,7 +196,7 @@ fn drive<'js>(ctx: Ctx<'js>, deadline: &Cell<Instant>) -> Result<()> {
                 ctx.eval::<(), _>(msg.get::<_, String>("script")?)?;
             }
             while ctx.execute_pending_job() {
-                if Instant::now() >= deadline.get() {
+                if deadline.is_expired() {
                     return Err(js_error("script execution deadline exceeded"));
                 }
             }
@@ -132,6 +206,7 @@ fn drive<'js>(ctx: Ctx<'js>, deadline: &Cell<Instant>) -> Result<()> {
             Ok(())
         })()
         .catch(&ctx);
+        drop(_guard);
         if let Err(error) = result {
             emit(json!({"event":"error","id":phase,"error":error.to_string().chars().take(512).collect::<String>()}).to_string())?;
             return Ok(());
@@ -143,9 +218,17 @@ pub fn run() -> Result<()> {
     let runtime = Runtime::new()?;
     runtime.set_memory_limit(48 * 1024 * 1024);
     runtime.set_max_stack_size(1024 * 1024);
-    let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(2)));
-    let limit = deadline.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= limit.get())));
+    let deadline = Arc::new(Deadline::default());
+    let watcher = Arc::clone(&deadline);
+    let watchdog = thread::Builder::new()
+        .name("lx-watchdog".into())
+        .stack_size(WATCHDOG_STACK_BYTES)
+        .spawn(move || watcher.watch())?;
+    let limit = Arc::clone(&deadline);
+    runtime.set_interrupt_handler(Some(Box::new(move || limit.is_expired())));
     let context = Context::full(&runtime)?;
-    context.with(|ctx| drive(ctx, &deadline))
+    let result = context.with(|ctx| drive(ctx, &deadline));
+    deadline.shutdown();
+    let _ = watchdog.join();
+    result
 }

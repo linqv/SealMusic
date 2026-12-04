@@ -143,6 +143,7 @@ export component SeekBar inherits Rectangle {
     out property <float> displayed-position: root.dragging
         ? root.preview-position : root.position;
     callback seek(float);
+    changed dragging => { PlaybackGlobal.seek-dragging = self.dragging; }
     private property <string> drag-track;
     private property <float> preview-position;
     private property <float> pointer-position: (touch.mouse-x / max(1px, touch.width)).clamp(0, 1) * root.duration;

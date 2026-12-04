@@ -202,9 +202,7 @@ impl CoverSource {
             let extension = match image::guess_format(bytes).ok()? {
                 ImageFormat::Png => ".png",
                 ImageFormat::Jpeg => ".jpg",
-                ImageFormat::Gif => ".gif",
                 ImageFormat::WebP => ".webp",
-                ImageFormat::Bmp => ".bmp",
                 _ => ".bin",
             };
             return Some(Self {
@@ -492,13 +490,11 @@ pub fn read_details(path: &Path) -> TrackDetails {
     extract_details(tagged.as_ref(), audio_quality, Some(path))
 }
 
-#[cfg(target_os = "linux")]
 pub fn read_details_from_reader<R: Read + Seek>(reader: R) -> TrackDetails {
     let (tagged, audio_quality) = read_tagged_and_quality(BufReader::new(reader), None);
     extract_details(tagged.as_ref(), audio_quality, None)
 }
 
-#[cfg(target_os = "linux")]
 fn skip_id3v2(bytes: &[u8]) -> &[u8] {
     if bytes.len() >= 10 && &bytes[..3] == b"ID3" {
         let flags = bytes[5];
@@ -518,7 +514,6 @@ fn skip_id3v2(bytes: &[u8]) -> &[u8] {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn parse_mp3_frame_header(header: [u8; 4]) -> Option<(u32, u32, usize)> {
     const MPEG1_L3_BITRATES: [u32; 16] =
         [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
@@ -552,7 +547,6 @@ fn parse_mp3_frame_header(header: [u8; 4]) -> Option<(u32, u32, usize)> {
     Some((bitrate, sample_rate, frame_len))
 }
 
-#[cfg(target_os = "linux")]
 pub fn probe_header_quality(bytes: &[u8], fallback_sample_rate: u32) -> Option<AudioQuality> {
     let fallback_sr = (fallback_sample_rate > 0).then_some(fallback_sample_rate);
     let body = skip_id3v2(bytes);
@@ -669,7 +663,6 @@ mod tests {
         assert!(quality.display_label().starts_with("FLAC · "));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn probes_header_quality_for_flac_wav_and_mp3_streams() {
         let flac =

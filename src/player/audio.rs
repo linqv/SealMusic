@@ -1,10 +1,12 @@
+#[cfg(test)]
+use std::sync::Condvar;
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rodio::{
@@ -52,6 +54,8 @@ struct Pcm {
     cancelled: AtomicBool,
     eof: AtomicBool,
     ended: AtomicBool,
+    #[cfg(test)]
+    ready: Condvar,
 }
 
 struct Buffer {
@@ -72,6 +76,7 @@ impl Pcm {
 
     fn decode(&self, source: &Mutex<Box<dyn Source + Send>>, mut ring: Producer<f32>) {
         let channels = usize::from(self.format.channels.get());
+        let cap = self.block * 20;
         let mut samples = Vec::with_capacity(self.block);
         while !self.cancelled.load(Ordering::Acquire) {
             let mut guard = source.lock().unwrap();
@@ -91,9 +96,16 @@ impl Pcm {
             // Preserve complete interleaved frames, including at the end of a malformed input.
             let len = samples.len() / channels * channels;
             ring.push_entire_slice(&samples[..len]).unwrap();
-            if samples.len() < self.block {
+            let eof = samples.len() < self.block;
+            if eof {
                 self.eof.store(true, Ordering::Release);
             }
+            if self.active.load(Ordering::Acquire) && (eof || cap - ring.slots() >= self.block * 3)
+            {
+                self.clock.set_flowing(true);
+            }
+            #[cfg(test)]
+            self.ready.notify_all();
         }
     }
 }
@@ -131,6 +143,8 @@ impl Playback {
             cancelled: AtomicBool::new(false),
             eof: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            #[cfg(test)]
+            ready: Condvar::new(),
         });
         self.current = Some(TrackAudio {
             source,
@@ -175,8 +189,14 @@ impl Playback {
             let mut buffer = pcm.buffer.lock().unwrap();
             buffer.attachment = buffer.attachment.wrapping_add(1);
             pcm.active.store(true, Ordering::Release);
+            let ready = pcm.eof.load(Ordering::Acquire)
+                || buffer.samples.as_ref().map_or(0, Consumer::slots) >= pcm.block * 3;
+            if ready {
+                pcm.clock.set_flowing(true);
+            }
             buffer.attachment
         };
+        let drain_frames = (drain.as_secs_f64() * f64::from(pcm.format.rate.get())).ceil() as u64;
         worker.unpark();
         PcmSource {
             frame: vec![0.0; usize::from(pcm.format.channels.get())],
@@ -186,8 +206,7 @@ impl Playback {
             attachment,
             generation,
             tx,
-            drain,
-            drain_until: None,
+            drain_frames,
             finished: false,
             primed: false,
         }
@@ -197,6 +216,7 @@ impl Playback {
         if let Some(audio) = &self.current {
             let buffer = audio.pcm.buffer.lock().unwrap();
             audio.pcm.active.store(false, Ordering::Release);
+            audio.pcm.clock.set_flowing(false);
             audio.pcm.clock.store(audio.pcm.position(&buffer));
         }
     }
@@ -204,6 +224,7 @@ impl Playback {
     pub(super) fn clear(&mut self) {
         if let Some(audio) = self.current.take() {
             audio.pcm.cancelled.store(true, Ordering::Release);
+            audio.pcm.clock.set_flowing(false);
             if let Some(worker) = audio.worker {
                 worker.unpark();
             }
@@ -224,6 +245,7 @@ impl Playback {
             buffer.frames = 0;
             audio.pcm.eof.store(false, Ordering::Release);
             audio.pcm.ended.store(false, Ordering::Release);
+            audio.pcm.clock.set_flowing(false);
             buffer.had_samples |= !position.is_zero();
             audio.pcm.clock.store(position);
             if let Some(worker) = &audio.worker {
@@ -236,6 +258,31 @@ impl Playback {
     pub(super) fn set_volume(&self, volume: f32) {
         if let Some(audio) = &self.current {
             audio.pcm.volume.store(volume.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_samples(&self, min_slots: usize, timeout: Duration) {
+        let Some(audio) = &self.current else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        let mut buffer = audio.pcm.buffer.lock().unwrap();
+        while !audio.pcm.eof.load(Ordering::Acquire)
+            && buffer.samples.as_ref().map_or(0, Consumer::slots) < min_slots
+        {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for decoded samples");
+            let (next, _) = audio.pcm.ready.wait_timeout(buffer, rem).unwrap();
+            buffer = next;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_primed(&self, timeout: Duration) {
+        if let Some(audio) = &self.current {
+            self.wait_for_samples(audio.pcm.block * 3, timeout);
         }
     }
 }
@@ -254,8 +301,7 @@ struct PcmSource {
     attachment: u64,
     generation: u64,
     tx: WeakControls,
-    drain: Duration,
-    drain_until: Option<Instant>,
+    drain_frames: u64,
     finished: bool,
     primed: bool,
 }
@@ -289,19 +335,17 @@ impl Iterator for PcmSource {
                 {
                     buffer.frames += 1;
                     buffer.had_samples = true;
-                    let interval = u64::from(self.pcm.format.rate.get()).div_ceil(50);
-                    if buffer.frames == 1 || buffer.frames.is_multiple_of(interval) {
+                    let block_frames = (self.pcm.block / self.frame.len()).max(1) as u64;
+                    if buffer.frames == 1 || buffer.frames.is_multiple_of(block_frames) {
                         self.pcm.clock.store(self.pcm.position(&buffer));
-                    }
-                    let block_frames = (self.pcm.block / self.frame.len()) as u64;
-                    if buffer.frames.is_multiple_of(block_frames) {
-                        self.worker.unpark();
+                        if buffer.frames.is_multiple_of(block_frames) {
+                            self.worker.unpark();
+                        }
                     }
                 } else if eof {
+                    self.pcm.clock.set_flowing(false);
                     // Let the device play queued samples before the worker closes the stream.
-                    let now = Instant::now();
-                    let until = self.drain_until.get_or_insert(now + self.drain);
-                    if !buffer.had_samples || now >= *until {
+                    if !buffer.had_samples || self.drain_frames == 0 {
                         if !self.pcm.ended.load(Ordering::Relaxed) {
                             self.pcm.clock.store(self.pcm.position(&buffer));
                             self.pcm.ended.store(true, Ordering::Release);
@@ -313,8 +357,10 @@ impl Iterator for PcmSource {
                         self.finished = true;
                         return None;
                     }
+                    self.drain_frames -= 1;
                 } else {
                     self.primed = false;
+                    self.pcm.clock.set_flowing(false);
                 }
             }
             self.channel = 0;
@@ -395,12 +441,8 @@ mod tests {
             1.0,
         );
         let mut output = playback.attach(1, WeakControls::default(), Duration::ZERO);
+        playback.wait_for_samples(2_000, Duration::from_secs(2));
         let audio = playback.current.as_ref().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while audio.pcm.buffer.lock().unwrap().samples.as_ref().map_or(0, Consumer::slots) < 2_000 {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
-        }
         let guard = audio.source.lock().unwrap();
         let continuous = signal[..2_000].iter().copied().eq(output.by_ref().take(2_000));
         drop(guard);
@@ -433,11 +475,8 @@ mod tests {
         assert_eq!(resumed.next(), Some(0.0));
         release.send(()).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while resumed.next() != Some(0.25) {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
-        }
+        playback.wait_primed(Duration::from_secs(2));
+        assert_eq!(resumed.next(), Some(0.25));
         assert_eq!(clock.position(), Duration::from_micros(125));
     }
 }

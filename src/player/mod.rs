@@ -4,17 +4,25 @@ mod collections;
 pub mod command;
 mod jobs;
 mod local;
-#[cfg(target_os = "linux")]
 mod online;
 mod output;
 pub mod state;
 
-#[cfg(all(test, target_os = "linux"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+#[cfg(test)]
+use std::sync::{
+    Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc::RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
 
 use audio::Playback;
 use clock::AudioClock;
+pub use clock::set_ui_waker;
 use collections::QueueSource;
 use command::{Inbox, PlayerCommand as Cmd, WeakControls};
 use jobs::{Completion as MediaDone, MediaJobs};
@@ -66,7 +74,6 @@ struct PlayerCore<F> {
     collections: Collections,
     queue: Queue,
     playlist_visible: bool,
-    #[cfg(target_os = "linux")]
     online: online::Online,
     query: String,
     pending_seek: Option<Duration>,
@@ -93,7 +100,7 @@ pub fn start(
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn spawn_test_worker(
     cfg: Config,
     shared: SharedState,
@@ -103,14 +110,23 @@ pub(crate) fn spawn_test_worker(
     thread::spawn(move || {
         let (mixer, mut output) =
             rodio::mixer::mixer(1.try_into().unwrap(), 8000.try_into().unwrap());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let running = Arc::new(AtomicBool::new(true));
         let active = running.clone();
+        let audio_gate = gate.clone();
         let audio = thread::spawn(move || {
-            while active.load(Ordering::Relaxed) {
+            let (lock, cv) = &*audio_gate;
+            let mut open = lock.lock().unwrap();
+            while active.load(Ordering::Acquire) {
+                if !*open {
+                    open = cv.wait(open).unwrap();
+                    continue;
+                }
+                drop(open);
                 for _ in 0..80 {
                     output.next();
                 }
-                thread::sleep(Duration::from_millis(10));
+                open = cv.wait_timeout(lock.lock().unwrap(), Duration::from_millis(10)).unwrap().0;
             }
         });
         let cfg = run_worker(
@@ -118,10 +134,11 @@ pub(crate) fn spawn_test_worker(
             Collections::default(),
             shared,
             inbox,
-            Output::simulated(mixer),
+            Output::simulated_with_gate(mixer, gate.clone()),
             publish,
         );
-        running.store(false, Ordering::Relaxed);
+        running.store(false, Ordering::Release);
+        gate.1.notify_all();
         let _ = audio.join();
         cfg
     })
@@ -154,7 +171,6 @@ fn run_worker(
         collections,
         queue: Queue::default(),
         playlist_visible: false,
-        #[cfg(target_os = "linux")]
         online: online::Online::new(inbox.sender.clone()),
         query: String::new(),
         pending_seek: None,
@@ -172,11 +188,28 @@ fn run_worker(
     core.collection_event();
     core.likes_event();
     core.request_scan(core.cfg.song_dir.clone(), true);
-    #[cfg(target_os = "linux")]
     core.script_event();
     core.broadcast();
     let rx = inbox.rx;
-    while let Ok(request) = rx.recv() {
+    loop {
+        let request = match core.output.pending_retry() {
+            None => rx.recv().ok(),
+            Some((_, deadline)) => {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(request) => Some(request),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(generation) = core.output.take_retry() {
+                            core.retry_output(generation);
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            }
+        };
+        let Some(request) = request else {
+            break;
+        };
         if matches!(request.command, Cmd::Shutdown) {
             break;
         }
@@ -193,23 +226,16 @@ fn run_worker(
     core.player.pause();
     core.output.close();
     core.sample_position();
-    #[cfg(target_os = "linux")]
-    {
-        core.cancel_load();
-        core.online.drop_active_stream();
-    }
+    core.cancel_load();
+    core.online.drop_active_stream();
     // A quit during initialization must keep the saved track and position.
     if core.initial_playback.is_none() || core.state.track.is_some() {
         core.cfg.current_song_path =
             core.state.track.as_ref().and_then(|track| track.local_path().map(ToOwned::to_owned));
-        #[cfg(target_os = "linux")]
-        {
-            core.cfg.current_online =
-                core.state.track.as_ref().and_then(|track| match &track.origin {
-                    crate::library::TrackOrigin::Online(reference) => Some(reference.clone()),
-                    _ => None,
-                });
-        }
+        core.cfg.current_online = core.state.track.as_ref().and_then(|track| match &track.origin {
+            crate::library::TrackOrigin::Online(reference) => Some(reference.clone()),
+            _ => None,
+        });
         core.cfg.progress = if core.state.status == Status::Stopped {
             0.
         } else {
@@ -239,12 +265,10 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             }
             return;
         }
-        #[cfg(target_os = "linux")]
         if !self.sync_stream() {
             self.broadcast();
             return;
         }
-        #[cfg(target_os = "linux")]
         if self.online.loading() {
             self.output.close();
             if !self.state.sink_empty {
@@ -280,7 +304,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         if let Err(e) = result {
             self.error(e);
         }
-        #[cfg(target_os = "linux")]
         if self.online.loading() && self.player.empty() {
             self.output.close();
         }
@@ -339,7 +362,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     fn rebuild_order(&mut self) {
         let playable = |track: &Arc<Track>| match &track.origin {
             crate::library::TrackOrigin::Local(path) => path.is_file(),
-            #[cfg(target_os = "linux")]
             crate::library::TrackOrigin::Online(reference) => {
                 reference.available_qualities(self.cfg.lx_script.as_ref()).next().is_some()
             }
@@ -350,7 +372,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             tracks
         } else {
             let mut tracks = self.tracks.to_vec();
-            #[cfg(target_os = "linux")]
             tracks.extend(self.online.tracks.iter().filter(|t| playable(t)).cloned());
             tracks
         };
@@ -378,7 +399,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.state.audio_quality = None;
         self.pending_seek = None;
         self.pending_local_details = None;
-        #[cfg(target_os = "linux")]
         self.online.cancel_details();
         self.project_details(metadata::TrackDetails::default(), true, true);
     }
@@ -438,7 +458,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
         self.rebuild_order();
         self.library_event();
-        #[cfg(target_os = "linux")]
         if (startup && self.cfg.current_online.is_some())
             || self.state.track.as_ref().is_some_and(|t| t.local_path().is_none())
         {
@@ -456,7 +475,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             self.details(&updated, false);
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
         if self.online.loading() {
             if self.state.track.is_some() {
                 self.clear_current_track();
@@ -467,7 +485,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
     fn details(&mut self, track: &Arc<Track>, changed: bool) {
         self.pending_local_details = None;
-        #[cfg(target_os = "linux")]
         self.online.cancel_details();
         match &track.origin {
             crate::library::TrackOrigin::Local(path) => {
@@ -481,7 +498,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     self.pending_local_details = Some(id);
                 }
             }
-            #[cfg(target_os = "linux")]
             crate::library::TrackOrigin::Online(reference) => {
                 let details = crate::online::inline_details(reference);
                 self.enhance_details(track, details.cover.is_none(), details.lyrics.is_empty());
@@ -508,7 +524,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
 
     fn waiting_for_startup_track(&self) -> bool {
-        #[cfg(target_os = "linux")]
         if self.online.loading() {
             return false;
         }
@@ -538,7 +553,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     }
                     self.error(err);
                 }
-                #[cfg(target_os = "linux")]
                 if startup
                     && self.state.track.is_none()
                     && !self.online.loading()
@@ -567,24 +581,12 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             {
                 self.pending_local_details = None;
                 let local_quality = details.audio_quality.take();
-                #[cfg(target_os = "linux")]
-                let using_online_stream = self.online.active_stream.is_some();
-                #[cfg(not(target_os = "linux"))]
-                let using_online_stream = false;
-                if !using_online_stream {
+                if self.online.active_stream.is_none() {
                     self.set_audio_quality(local_quality);
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let track = self.state.track.as_ref().unwrap().clone();
-                    self.enhance_details(
-                        &track,
-                        details.cover.is_none(),
-                        details.lyrics.is_empty(),
-                    );
-                }
+                let track = self.state.track.as_ref().unwrap().clone();
+                self.enhance_details(&track, details.cover.is_none(), details.lyrics.is_empty());
                 self.project_details(details, true, true);
-                #[cfg(target_os = "linux")]
                 self.sync_stream();
                 self.broadcast();
             }
@@ -602,7 +604,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn merge_details(
         &mut self,
         track_id: &crate::library::TrackId,
@@ -663,13 +664,10 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
 
     fn load(&mut self, t: Arc<Track>, opts: LoadOptions) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        {
-            self.cancel_load();
-            if opts.via_lx || t.local_path().is_none() {
-                self.begin_online(t, opts);
-                return Ok(());
-            }
+        self.cancel_load();
+        if opts.via_lx || t.local_path().is_none() {
+            self.begin_online(t, opts);
+            return Ok(());
         }
         let source = match local::decode(t.local_path().ok_or("Missing local path")?) {
             Ok(source) => source,
@@ -704,11 +702,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         let was_deferred = self.state.deferred;
         self.playback_gen = self.playback_gen.wrapping_add(1);
         let clock = Arc::new(AudioClock::new(Duration::ZERO));
-        #[cfg(target_os = "linux")]
         let had_online_stream = self.online.active_stream.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let had_online_stream = false;
-        #[cfg(target_os = "linux")]
         self.online.drop_active_stream();
         let refresh_local_quality =
             t.local_path().is_some() && (had_online_stream || self.state.audio_quality.is_none());
@@ -787,25 +781,17 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.schedule_output_retry(format!("Audio output: {error}"));
     }
     fn schedule_output_retry(&mut self, error: String) {
-        let Some(delay) = self.output.next_retry() else {
+        if !self.output.schedule_retry() {
             self.pause_output();
             self.error(error);
             self.broadcast();
-            return;
-        };
-        let generation = self.output.generation();
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            thread::sleep(delay);
-            tx.send(Cmd::RetryOutput {
-                generation,
-            });
-        });
+        }
     }
     fn retry_output(&mut self, generation: u64) {
         if generation != self.output.generation() || self.state.status != Status::Playing {
             return;
         }
+        self.output.take_retry();
         if let Err(error) = self.attach_output() {
             self.schedule_output_retry(error);
         }
@@ -819,20 +805,16 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.state.status = Status::Stopped;
     }
     fn stop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            self.cancel_load();
-            let had_stream = self.online.active_stream.is_some();
-            self.online.drop_active_stream();
-            if had_stream {
-                self.state.audio_quality = None;
-            }
+        self.cancel_load();
+        let had_stream = self.online.active_stream.is_some();
+        self.online.drop_active_stream();
+        if had_stream {
+            self.state.audio_quality = None;
         }
         self.state.deferred = false;
         self.clear_sink();
     }
     pub(super) fn stop_if_drained(&mut self) {
-        #[cfg(target_os = "linux")]
         if self.online.loading() {
             return;
         }
@@ -841,7 +823,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
     }
     fn play(&mut self) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
         if let Some((label, resume_current)) = self.online.resume_pending() {
             (self.publish)(Event::Loading(label, false));
             if resume_current && !self.player.empty() && !self.output.is_open() {
@@ -876,16 +857,11 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         Ok(())
     }
     fn navigate(&mut self, next: bool, finished: bool) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
         let (pending_target, skip) = self.online.nav_context(next);
-        #[cfg(not(target_os = "linux"))]
-        let (pending_target, skip): (Option<&Arc<Track>>, usize) = (None, 0);
         let current = pending_target
             .filter(|t| self.queue.get(&t.id).is_some())
             .or(self.state.track.as_ref());
-        let status = self.state.status;
-        #[cfg(target_os = "linux")]
-        let status = self.online.target_status().unwrap_or(status);
+        let status = self.online.target_status().unwrap_or(self.state.status);
         let (target, from_history) =
             self.queue.step_skip(current.map(|t| &t.id), next, self.state.loop_mode, skip);
         if let Some(t) = target {
@@ -935,9 +911,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
         match cmd {
             Cmd::TogglePlayPause => {
-                let status = self.state.status;
-                #[cfg(target_os = "linux")]
-                let status = self.online.target_status().unwrap_or(status);
+                let status = self.online.target_status().unwrap_or(self.state.status);
                 return self.handle(if status == Status::Playing {
                     Cmd::Pause
                 } else {
@@ -946,7 +920,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             }
             Cmd::Play => self.play()?,
             Cmd::Pause => {
-                #[cfg(target_os = "linux")]
                 if let Some(label) = self.online.pause_pending(self.state.status == Status::Playing)
                 {
                     (self.publish)(Event::Loading(label, true));
@@ -1059,12 +1032,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 self.output_error(generation, error);
                 return Ok(());
             }
-            Cmd::RetryOutput {
-                generation,
-            } => {
-                self.retry_output(generation);
-                return Ok(());
-            }
             Cmd::Sort(key, asc) => {
                 self.cfg.sort_key = key;
                 self.cfg.sort_ascending = asc;
@@ -1075,47 +1042,36 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 self.library_event();
                 self.collection_event();
             }
-            #[cfg(target_os = "linux")]
             Cmd::SearchCatalog(source, query, page) => {
                 self.search_catalog(source, query, page);
                 return Ok(());
             }
-            #[cfg(target_os = "linux")]
             Cmd::CancelCatalog => {
                 self.cancel_catalog(false);
                 return Ok(());
             }
-            #[cfg(target_os = "linux")]
             Cmd::AbortCatalogSearch => {
                 self.cancel_catalog(true);
                 return Ok(());
             }
-            #[cfg(target_os = "linux")]
             Cmd::PlayCatalog(id) => {
                 if let Some(track) = self.online.find_catalog_track(&id) {
                     self.load(track, LoadOptions::from_source(QueueSource::Library, false))?;
                 }
             }
-            #[cfg(target_os = "linux")]
             Cmd::OnlineDone(done) => {
                 self.complete_online(done);
                 return Ok(());
             }
-            #[cfg(target_os = "linux")]
             Cmd::ImportScript(path) => self.load_script(path, None),
-            #[cfg(target_os = "linux")]
             Cmd::SelectScript(id) => self.select_script(&id),
-            #[cfg(target_os = "linux")]
             Cmd::RemoveScript(id) => self.remove_script(&id),
-            #[cfg(target_os = "linux")]
             Cmd::EnableScript(enabled) => self.enable_script(enabled),
-            #[cfg(target_os = "linux")]
             Cmd::PlayLocalSource(id) => {
                 if let Some(track) = self.find_library_track(&id) {
                     self.load(track, LoadOptions::from_source(QueueSource::Library, true))?;
                 }
             }
-            #[cfg(target_os = "linux")]
             Cmd::SetOnlineQuality(quality) => {
                 if crate::online::is_quality(&quality) {
                     self.cfg.online_quality = quality;
@@ -1153,13 +1109,9 @@ impl<F: FnMut(Event)> PlayerCore<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{
-            Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-            mpsc,
-        },
-        time::Instant,
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
     };
 
     use super::*;
@@ -1172,16 +1124,11 @@ mod tests {
         events: Arc<Mutex<Vec<Event>>>,
         tracks: Vec<Arc<Track>>,
         temp_dir: Option<PathBuf>,
-        running: Arc<AtomicBool>,
-        audio: Option<thread::JoinHandle<()>>,
+        output: rodio::mixer::MixerSource,
     }
 
     impl Drop for TestHarness {
         fn drop(&mut self) {
-            self.running.store(false, Ordering::Relaxed);
-            if let Some(handle) = self.audio.take() {
-                let _ = handle.join();
-            }
             if let Some(dir) = &self.temp_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -1210,18 +1157,8 @@ mod tests {
                 (Some(dir), tracks)
             };
 
-            let (mixer, mut output) =
+            let (mixer, output) =
                 rodio::mixer::mixer(1.try_into().unwrap(), 8000.try_into().unwrap());
-            let running = Arc::new(AtomicBool::new(true));
-            let active = running.clone();
-            let audio = thread::spawn(move || {
-                while active.load(Ordering::Relaxed) {
-                    for _ in 0..80 {
-                        output.next();
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-            });
 
             let events = Arc::new(Mutex::new(Vec::new()));
             let sink = events.clone();
@@ -1235,7 +1172,6 @@ mod tests {
                 collections: Collections::default(),
                 queue: Queue::default(),
                 playlist_visible: false,
-                #[cfg(target_os = "linux")]
                 online: online::Online::new(Default::default()),
                 query: String::new(),
                 pending_seek: None,
@@ -1259,8 +1195,7 @@ mod tests {
                 events,
                 tracks,
                 temp_dir,
-                running,
-                audio: Some(audio),
+                output,
             }
         }
         fn finish_track(&mut self) {
@@ -1276,7 +1211,6 @@ mod tests {
             scan
         }
 
-        #[cfg(target_os = "linux")]
         fn refresh(&mut self, directory: PathBuf) {
             self.core.handle(Cmd::Refresh(directory)).unwrap();
             while !self.finish_media() {}
@@ -1293,6 +1227,14 @@ mod tests {
             let expected = self.core.playback_gen;
             self.core.broadcast();
             let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.core.player.empty() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "Track did not drain before deadline");
+                self.core.player.wait_primed(remaining);
+                for _ in 0..80 {
+                    self.output.next();
+                }
+            }
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let request =
@@ -1367,7 +1309,6 @@ mod tests {
         assert!(h.core.state.cover_source.is_some());
         assert!(!h.core.state.lyrics.is_empty());
         assert!(h.core.state.audio_quality.is_some());
-        #[cfg(target_os = "linux")]
         assert!(h.core.online.details_id().is_none());
     }
 
@@ -1637,7 +1578,6 @@ mod tests {
         assert!(h.events.lock().unwrap().iter().any(|ev| matches!(ev, Event::Error(_))));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn event_driven_worker_advances_on_natural_eof_and_tracks_live_position() {
         let dir = tempfile::tempdir().unwrap();
@@ -1668,35 +1608,57 @@ mod tests {
             loop_mode: LoopMode::None,
             ..Default::default()
         };
-        let worker = spawn_test_worker(cfg, shared.clone(), inbox, |_| {});
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let worker = spawn_test_worker(cfg, shared.clone(), inbox, move |ev| {
+            let _ = ev_tx.send(ev);
+        });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while shared.read().unwrap().track.as_ref().map(|t| &t.id) != Some(&first_id) {
-            assert!(Instant::now() < deadline, "Initial track did not load");
-            thread::sleep(Duration::from_millis(10));
-        }
+        let wait_state = |pred: &dyn Fn(&PlaybackState) -> bool, msg: &str| {
+            loop {
+                if pred(&shared.read().unwrap()) {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let ev = ev_rx.recv_timeout(remaining).expect(msg);
+                if let Event::State(s, _) = ev
+                    && pred(&s)
+                {
+                    return;
+                }
+            }
+        };
+
+        wait_state(
+            &|s| s.track.as_ref().map(|t| &t.id) == Some(&first_id),
+            "Initial track did not load",
+        );
 
         controls.send(Cmd::Play);
-        let mut saw_progress = false;
-        while shared.read().unwrap().track.as_ref().map(|t| &t.id) != Some(&second_id) {
-            assert!(Instant::now() < deadline, "Worker did not auto-advance to second track");
-            let pos = shared.read().unwrap().position_now();
-            if !pos.is_zero() {
-                saw_progress = true;
+        let mut first_clock = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ev =
+                ev_rx.recv_timeout(remaining).expect("Worker did not auto-advance to second track");
+            if let Event::State(s, _) = ev {
+                if s.track.as_ref().map(|t| &t.id) == Some(&first_id) && s.status == Status::Playing
+                {
+                    first_clock = s.clock.clone();
+                } else if s.track.as_ref().map(|t| &t.id) == Some(&second_id) {
+                    break;
+                }
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_progress, "Expected live AudioClock position to advance during playback");
+        assert!(
+            first_clock.is_some_and(|clock| !clock.position().is_zero()),
+            "Expected live AudioClock position to advance during playback"
+        );
 
-        while shared.read().unwrap().status != Status::Stopped {
-            assert!(Instant::now() < deadline, "Worker did not stop after final track");
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_state(&|s| s.status == Status::Stopped, "Worker did not stop after final track");
         controls.send(Cmd::Shutdown);
         worker.join().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     mod online_state_tests {
         use std::collections::BTreeMap;
 

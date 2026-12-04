@@ -503,6 +503,7 @@ pub fn start(
 mod tests {
     use std::{collections::HashMap, path::Path};
 
+    use futures_lite::StreamExt;
     use mpris_server::zbus::{
         self, fdo,
         names::BusName,
@@ -791,6 +792,24 @@ mod tests {
                 .unwrap()
         }
 
+        fn run_timed<T>(fut: impl std::future::Future<Output = T>) -> T {
+            tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(
+                async {
+                    tokio::time::timeout(Duration::from_secs(5), fut)
+                        .await
+                        .expect("MPRIS D-Bus roundtrip timed out")
+                },
+            )
+        }
+
+        async fn wait_for_bus_owner(dbus: &fdo::DBusProxy<'_>, bus_name: &BusName<'_>) {
+            let mut stream =
+                dbus.receive_name_owner_changed_with_args(&[(0, bus_name.as_str())]).await.unwrap();
+            while !dbus.name_has_owner(bus_name.clone()).await.unwrap() {
+                stream.next().await.expect("MPRIS bus name did not register");
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tagged.flac");
         let first = dir.path().join("01_first.flac");
@@ -812,19 +831,12 @@ mod tests {
             }
         });
 
-        let cached_art_path = block_on(async {
+        let cached_art_path = run_timed(async {
             let conn = zbus::Connection::session().await.unwrap();
             let bus_name =
                 BusName::try_from(format!("org.mpris.MediaPlayer2.{}", crate::APP_ID)).unwrap();
             let dbus = fdo::DBusProxy::new(&conn).await.unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !dbus.name_has_owner(bus_name.clone()).await.unwrap() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "MPRIS bus name did not register in time"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
+            wait_for_bus_owner(&dbus, &bus_name).await;
             assert!(can_run_hidden.load(Ordering::Acquire));
 
             let root = uncached_proxy(&conn, bus_name.as_str(), "org.mpris.MediaPlayer2").await;
@@ -843,13 +855,18 @@ mod tests {
 
             let player =
                 uncached_proxy(&conn, bus_name.as_str(), "org.mpris.MediaPlayer2.Player").await;
+            let props = fdo::PropertiesProxy::builder(&conn)
+                .destination(bus_name.as_str())
+                .unwrap()
+                .path("/org/mpris/MediaPlayer2")
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let mut prop_changes = props.receive_properties_changed().await.unwrap();
 
             while !player.get_property::<bool>("CanPlay").await.unwrap() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "Player library did not become ready in time"
-                );
-                thread::sleep(Duration::from_millis(20));
+                prop_changes.next().await.expect("Player library did not become ready");
             }
             assert!(player.get_property::<bool>("CanControl").await.unwrap());
             assert!(player.get_property::<bool>("CanPause").await.unwrap());
@@ -862,8 +879,7 @@ mod tests {
                 if current.contains_key("mpris:artUrl") && current.contains_key(SYNCED_LYRICS_KEY) {
                     break current;
                 }
-                assert!(std::time::Instant::now() < deadline, "Track details did not load");
-                thread::sleep(Duration::from_millis(20));
+                prop_changes.next().await.expect("Track details did not load");
             };
             let track_id_1 =
                 OwnedObjectPath::try_from(meta["mpris:trackid"].try_clone().unwrap()).unwrap();
@@ -974,21 +990,25 @@ mod tests {
                 let _ = desktop.send(*seeked);
             }
         });
-        block_on(async {
+        run_timed(async {
             let conn = zbus::Connection::session().await.unwrap();
             let bus_name =
                 BusName::try_from(format!("org.mpris.MediaPlayer2.{}", crate::APP_ID)).unwrap();
             let dbus = fdo::DBusProxy::new(&conn).await.unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !dbus.name_has_owner(bus_name.clone()).await.unwrap() {
-                assert!(std::time::Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(20));
-            }
+            wait_for_bus_owner(&dbus, &bus_name).await;
             let player =
                 uncached_proxy(&conn, bus_name.as_str(), "org.mpris.MediaPlayer2.Player").await;
+            let props = fdo::PropertiesProxy::builder(&conn)
+                .destination(bus_name.as_str())
+                .unwrap()
+                .path("/org/mpris/MediaPlayer2")
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let mut prop_changes = props.receive_properties_changed().await.unwrap();
             while !player.get_property::<bool>("CanPlay").await.unwrap() {
-                assert!(std::time::Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(20));
+                prop_changes.next().await.expect("Deferred online track did not become ready");
             }
             let meta: HashMap<String, OwnedValue> = player.get_property("Metadata").await.unwrap();
             let online_id =

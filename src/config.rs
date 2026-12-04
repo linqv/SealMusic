@@ -27,16 +27,11 @@ pub(crate) fn save_toml(
 pub struct Config {
     pub song_dir: PathBuf,
     pub current_song_path: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
     pub lx_script: Option<crate::online::Script>,
-    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lx_saved_scripts: Vec<crate::online::Script>,
-    #[cfg(target_os = "linux")]
     pub online_quality: String,
-    #[cfg(target_os = "linux")]
     pub online_search_source: String,
-    #[cfg(target_os = "linux")]
     pub current_online: Option<crate::online::OnlineTrack>,
     pub progress: f32,
     pub loop_mode: LoopMode,
@@ -59,15 +54,10 @@ impl Default for Config {
         Self {
             song_dir: home::home_dir().unwrap_or_default().join("Music"),
             current_song_path: None,
-            #[cfg(target_os = "linux")]
             lx_script: None,
-            #[cfg(target_os = "linux")]
             lx_saved_scripts: Vec::new(),
-            #[cfg(target_os = "linux")]
             online_quality: crate::online::DEFAULT_QUALITY.into(),
-            #[cfg(target_os = "linux")]
             online_search_source: crate::online::DEFAULT_SEARCH_SOURCE.into(),
-            #[cfg(target_os = "linux")]
             current_online: None,
             progress: 0.,
             loop_mode: LoopMode::Playlist,
@@ -121,11 +111,9 @@ impl Config {
         if cfg.current_page == 2 {
             cfg.current_page = 0;
         }
-        #[cfg(target_os = "linux")]
         if !crate::online::is_quality(&cfg.online_quality) {
             cfg.online_quality = crate::online::DEFAULT_QUALITY.into();
         }
-        #[cfg(target_os = "linux")]
         if !crate::online::is_search_source(&cfg.online_search_source) {
             cfg.online_search_source = crate::online::DEFAULT_SEARCH_SOURCE.into();
         }
@@ -180,14 +168,10 @@ mod tests {
         assert_eq!(saved["loop_mode"].as_str(), Some("None"));
         assert_eq!(saved["sort_key"].as_str(), Some("ByDuration"));
 
-        #[cfg(target_os = "linux")]
-        {
-            let cfg =
-                Config::parse("online_quality='dsd'\nonline_search_source='unknown'").unwrap();
-            assert_eq!(
-                (cfg.online_quality.as_str(), cfg.online_search_source.as_str()),
-                ("320k", "kw")
-            );
-        }
+        let cfg = Config::parse("online_quality='dsd'\nonline_search_source='unknown'").unwrap();
+        assert_eq!(
+            (cfg.online_quality.as_str(), cfg.online_search_source.as_str()),
+            ("320k", "kw")
+        );
     }
 }

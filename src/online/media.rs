@@ -174,7 +174,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let (done, finished) = futures_channel::oneshot::channel();
+            let (done, finished) = tokio::sync::oneshot::channel();
             let prepared = download_and_decode(response, "wy · flac", LIMIT, false, move || {
                 let _ = done.send(());
             })
@@ -240,7 +240,7 @@ mod tests {
             });
             runtime().block_on(async {
                 let response = client().get(url).send().await.unwrap();
-                let (done, finished) = futures_channel::oneshot::channel();
+                let (done, finished) = tokio::sync::oneshot::channel();
                 let mut ready = download_and_decode(response, "kw", LIMIT, false, move || {
                     let _ = done.send(());
                 })

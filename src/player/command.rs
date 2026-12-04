@@ -41,30 +41,16 @@ pub enum PlayerCommand {
         generation: u64,
         error: rodio::CpalError,
     },
-    RetryOutput {
-        generation: u64,
-    },
-    #[cfg(target_os = "linux")]
     SearchCatalog(String, String, u32),
-    #[cfg(target_os = "linux")]
     CancelCatalog,
-    #[cfg(target_os = "linux")]
     AbortCatalogSearch,
-    #[cfg(target_os = "linux")]
     PlayCatalog(TrackId),
-    #[cfg(target_os = "linux")]
     ImportScript(PathBuf),
-    #[cfg(target_os = "linux")]
     SelectScript(String),
-    #[cfg(target_os = "linux")]
     RemoveScript(String),
-    #[cfg(target_os = "linux")]
     EnableScript(bool),
-    #[cfg(target_os = "linux")]
     OnlineDone(super::online::Completion),
-    #[cfg(target_os = "linux")]
     PlayLocalSource(TrackId),
-    #[cfg(target_os = "linux")]
     SetOnlineQuality(String),
     #[cfg(target_os = "linux")]
     Raise,

@@ -512,8 +512,11 @@ component LyricsView inherits Flickable {
 
     flicked => {
         root.stop-glide();
-        manual-scroll.start();
-        manual-scroll.restart();
+        if manual-scroll.running {
+            manual-scroll.restart();
+        } else {
+            manual-scroll.start();
+        }
     }
 
     manual-scroll := Timer {
@@ -736,7 +739,7 @@ export component NowPlaying inherits Rectangle {
         : DisplayGlobal.current_song.singer != "" ? DisplayGlobal.current_song.singer : DisplayGlobal.current_song.album;
     private property <bool> show-remaining: true;
     private property <bool> pointer-active: true;
-    private property <int> idle-ticks: 0;
+    private property <bool> pointer-moved: false;
     private property <bool> auto-hide-chrome: root.resting-open && !PlaybackGlobal.paused && !root.show-playlist;
     private property <bool> tabs-visible: root.show-playlist || root.pointer-active
         || tabs-hover.has-hover || lyrics-tab.hovered || playlist-tab.hovered
@@ -749,10 +752,14 @@ export component NowPlaying inherits Rectangle {
     }
 
     function wake-chrome() {
-        root.idle-ticks = 0;
         root.pointer-active = true;
-        if root.auto-hide-chrome && !chrome-idle.running {
-            chrome-idle.start();
+        if root.auto-hide-chrome {
+            if chrome-idle.running {
+                root.pointer-moved = true;
+            } else {
+                root.pointer-moved = false;
+                chrome-idle.start();
+            }
         }
     }
 
@@ -761,7 +768,7 @@ export component NowPlaying inherits Rectangle {
             root.wake-chrome();
         } else {
             chrome-idle.stop();
-            root.idle-ticks = 0;
+            root.pointer-moved = false;
             if PlaybackGlobal.paused || root.show-playlist {
                 root.pointer-active = true;
             }
@@ -769,11 +776,12 @@ export component NowPlaying inherits Rectangle {
     }
 
     chrome-idle := Timer {
-        interval: 500ms;
+        interval: 2500ms;
         running: false;
         triggered => {
-            root.idle-ticks += 1;
-            if root.idle-ticks >= 5 {
+            if root.pointer-moved {
+                root.pointer-moved = false;
+            } else {
                 self.stop();
                 root.pointer-active = false;
             }

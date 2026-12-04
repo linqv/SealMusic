@@ -7,7 +7,7 @@ pub fn decode(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
     Decoder::try_from(file).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::{fs, path::Path, time::Duration};
 

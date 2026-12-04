@@ -32,11 +32,7 @@ The fork stores its configuration in `$XDG_CONFIG_HOME/sealmusic/config.toml`, d
 
 ## Linux rendering
 
-SealMusic uses FemtoVG with OpenGL ES by default on Wayland. Set `SLINT_BACKEND=winit-femtovg` to select it explicitly. If OpenGL ES is unavailable, fully quit SealMusic and restart it with Slint's CPU renderer.
-
-```sh
-SLINT_BACKEND=winit-software ./target/release/sealmusic
-```
+SealMusic uses FemtoVG with OpenGL ES on Wayland. Set `SLINT_BACKEND=winit-femtovg` to select it explicitly. The build does not include Slint's CPU renderer, so SealMusic needs a working OpenGL ES driver.
 
 ## Build and package
 

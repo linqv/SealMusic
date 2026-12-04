@@ -130,7 +130,6 @@ mod saved_tracks {
             artist: Cow<'a, str>,
             duration: Duration,
         },
-        #[cfg(target_os = "linux")]
         Online {
             reference: Cow<'a, crate::online::OnlineTrack>,
         },
@@ -147,7 +146,6 @@ mod saved_tracks {
                 artist: Cow::Borrowed(&track.artist),
                 duration: track.duration,
             },
-            #[cfg(target_os = "linux")]
             TrackOrigin::Online(reference) => SavedTrack::Online {
                 reference: Cow::Borrowed(reference),
             },
@@ -176,7 +174,6 @@ mod saved_tracks {
                         duration,
                     )))
                 }
-                #[cfg(target_os = "linux")]
                 SavedTrack::Online {
                     reference,
                 } => reference.track().ok(),
@@ -186,9 +183,9 @@ mod saved_tracks {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt, time::Duration};
+    use std::time::Duration;
 
     use super::*;
     use crate::library::{TrackId, TrackOrigin};
@@ -219,7 +216,13 @@ mod tests {
 
     #[test]
     fn collections_preserve_local_paths_and_online_references() {
-        let path = PathBuf::from(OsString::from_vec(b"/music/non-utf8-\xff.flac".to_vec()));
+        #[cfg(unix)]
+        let path = {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            PathBuf::from(OsString::from_vec(b"/music/non-utf8-\xff.flac".to_vec()))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from("/music/local.flac");
         let local = Arc::new(Track::new(
             TrackId::local(&path),
             TrackOrigin::Local(path),

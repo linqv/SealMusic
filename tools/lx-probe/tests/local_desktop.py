@@ -21,14 +21,49 @@ OBJECT = '/org/mpris/MediaPlayer2'
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def wait_for(check, timeout=12):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = check()
-        if value:
-            return value
-        time.sleep(.08)
-    raise AssertionError(f'timed out waiting for {check}')
+class BusSignalWaiter:
+    def __init__(self, env):
+        self.cond = threading.Condition()
+        self._proc = subprocess.Popen(
+            [
+                'busctl', '--user', 'monitor', '--json=short',
+                f"type='signal',path='{OBJECT}'",
+                f"type='signal',member='NameOwnerChanged',arg0='{SERVICE}'",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        for _ in self._proc.stdout:
+            self.notify()
+
+    def notify(self):
+        with self.cond:
+            self.cond.notify_all()
+
+    def wait_for(self, check, timeout=12, max_step=None):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = check()
+            if value:
+                return value
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f'timed out waiting for {check}')
+            with self.cond:
+                self.cond.wait(timeout=remaining if max_step is None else min(remaining, max_step))
+
+    def close(self):
+        if self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
 
 
 def cli(*args):
@@ -60,6 +95,7 @@ class Server(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.paths.append(self.path)
+        self.server.waiter.notify()
         if self.path == '/hold':
             self.server.held.set()
             self.server.release.wait(8)
@@ -136,6 +172,8 @@ lx.send('inited', {sources: {local: {type: 'music', actions: ['musicUrl','lyric'
     for key in ('DISPLAY', 'WINIT_UNIX_BACKEND', 'http_proxy', 'https_proxy', 'all_proxy',
                 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
         env.pop(key, None)
+    waiter = BusSignalWaiter(env)
+    server.waiter = waiter
 
     def capture(label):
         if captures and shutil.which('grim'):
@@ -167,8 +205,9 @@ lx.send('inited', {sources: {local: {type: 'music', actions: ['musicUrl','lyric'
             def includes(key, value):
                 return value in str(metadata().get(key, ''))
 
-            wait_for(lambda: includes('xesam:title', 'A'))
-            time.sleep(.3)
+            waiter.wait_for(lambda: includes('xesam:title', 'A'))
+            with waiter.cond:
+                waiter.cond.wait(timeout=0.3)
             assert 'mpris:artUrl' not in metadata() and not server.paths
         finally:
             stop(app, log_file)
@@ -184,19 +223,21 @@ lx.send('inited', {sources: {local: {type: 'music', actions: ['musicUrl','lyric'
             def includes(key, value):
                 return value in str(metadata().get(key, ''))
 
-            wait_for(lambda: includes('xesam:title', 'A'))
-            wait_for(lambda: includes('mpris:artUrl', 'file:'))
-            lyrics_key = wait_for(lambda: next((k for k in metadata() if k.endswith(':syncedLyrics')), None))
+            waiter.wait_for(lambda: includes('xesam:title', 'A'))
+            waiter.wait_for(lambda: includes('mpris:artUrl', 'file:'))
+            lyrics_key = waiter.wait_for(lambda: next((k for k in metadata() if k.endswith(':syncedLyrics')), None))
             assert includes(lyrics_key, 'First line')
             old_art = next((work / 'cache/sealmusic/art').iterdir())
             player('Play')
-            wait_for(lambda: prop('PlaybackStatus') == 'Playing' and prop('Position') > 100000)
+            waiter.wait_for(lambda: prop('PlaybackStatus') == 'Playing')
+            waiter.wait_for(lambda: (prop('Position') or 0) > 100000, max_step=0.12)
             capture('A-lyrics')
             player('Next')
-            wait_for(lambda: includes('xesam:title', 'B'))
-            wait_for(lambda: '/oversize' in server.paths)
+            waiter.wait_for(lambda: includes('xesam:title', 'B'))
+            waiter.wait_for(lambda: '/oversize' in server.paths)
             assert lyrics_key not in metadata() and 'mpris:artUrl' not in metadata() and not old_art.exists()
-            wait_for(lambda: prop('Position') > 100000 and prop('PlaybackStatus') == 'Playing')
+            waiter.wait_for(lambda: prop('PlaybackStatus') == 'Playing')
+            waiter.wait_for(lambda: (prop('Position') or 0) > 100000, max_step=0.12)
             capture('B-cleared')
             player('Next')
             assert server.held.wait(5), 'C did not start its details request'
@@ -206,7 +247,8 @@ lx.send('inited', {sources: {local: {type: 'music', actions: ['musicUrl','lyric'
             worker = next(pid for pid in workers if b'--lx-worker' in Path(f'/proc/{pid}/cmdline').read_bytes())
             os.kill(worker, signal.SIGKILL)
             server.release.set()
-            wait_for(lambda: includes('xesam:title', 'C') and prop('Position') > 200000)
+            waiter.wait_for(lambda: includes('xesam:title', 'C'))
+            waiter.wait_for(lambda: (prop('Position') or 0) > 200000, max_step=0.12)
             assert prop('PlaybackStatus') == 'Playing' and lyrics_key not in metadata()
             assert '/media' not in server.paths
             assert before == {p: hashlib.sha256(p.read_bytes()).digest() for p in library.iterdir()}
@@ -215,6 +257,7 @@ lx.send('inited', {sources: {local: {type: 'music', actions: ['musicUrl','lyric'
             server.release.set()
             stop(app, log_file)
     finally:
+        waiter.close()
         server.shutdown()
         server.server_close()
 

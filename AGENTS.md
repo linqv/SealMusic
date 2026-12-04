@@ -34,7 +34,7 @@ Instructions for AI coding agents working in this repository.
 - **Stable track identity:** Use `TrackId` (`/dev/sealmusic/track/local_<hex>`) for track selection and `SeekTo` / MPRIS `SetPosition` validation — never list indices.
 - **GUI thread safety:** Update Slint properties only via `slint::invoke_from_event_loop`. Keep queue/history in Rust.
 - **Linux Wayland-only backend:** Linux builds enable `slint`'s `backend-winit-wayland` (no `backend-winit-x11`, no `unstable-winit-030`, no X11 window positioning or unminimize calls). File dialogs attach via `raw-window-handle-06` (`xdg-foreign` on Wayland), and `set_xdg_app_id(APP_ID)` provides native Wayland app identification.
-- **MPRIS isolation:** Keep Linux-only dependencies (`mpris-server`, `futures-channel`, `futures-lite`, `url`, `tempfile`) under `[target.'cfg(target_os = "linux")'.dependencies]` and isolate code behind `#[cfg(target_os = "linux")]`. Startup must still succeed when no D-Bus session bus is available (MPRIS disables itself and sets `can_run_hidden = false`).
+- **Platform isolation:** General features (online playback / LX custom sources, collections, metadata probing, system theme following) are cross-platform and must not be gated as Linux-only. Only isolate genuinely platform-specific integrations behind `#[cfg(...)]` — such as Linux MPRIS (`mpris-server`, `futures-channel`, `futures-lite` under `[target.'cfg(target_os = "linux")'.dependencies]`), Linux audio backend fallback (`cpal`), Wayland-specific hooks, and Windows resources. Startup must still succeed when no D-Bus session bus is available (MPRIS disables itself and sets `can_run_hidden = false`).
 - **Scope guardrails:** Metadata and library scanning are strictly read-only — no tag editing, no file deletion, no spectrum/FFT, and no pinyin sorting (plain deterministic string order).
 - **Navigation pages** are Gallery (`0`), Search (`1`), and Settings (`3`). The playback cover opens Lyrics and the Play queue over the current page.
 
@@ -53,7 +53,7 @@ Instructions for AI coding agents working in this repository.
 
 ## Theme & Localization
 - Custom `Theme` global in [ui/theme.slint](ui/theme.slint); light/dark controlled by `Theme.is-dark` via `set_light_theme()` alongside Slint `Palette.color-scheme`.
-- On Linux, `theme_watcher` subscribes to `org.freedesktop.portal.Settings` (`org.freedesktop.appearance` / `color-scheme`) over D-Bus; non-Linux targets fall back to polling via `dark-light`.
+- System theme following uses Slint's cross-platform `Palette.color-scheme` (`follow_system_palette()` in `ui/app.slint`) on all platforms.
 - Only English (`""`) and Simplified Chinese (`"zh_CN"`) are bundled (`lang/sealmusic.pot`, `lang/zh_CN/LC_MESSAGES/sealmusic.po`); unsupported codes in config fall back to `""`.
 
 ## Conventions

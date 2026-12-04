@@ -43,7 +43,6 @@ impl TrackId {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackOrigin {
     Local(PathBuf),
-    #[cfg(target_os = "linux")]
     Online(crate::online::OnlineTrack),
 }
 
@@ -78,7 +77,6 @@ impl Track {
     pub fn local_path(&self) -> Option<&Path> {
         match &self.origin {
             TrackOrigin::Local(path) => Some(path),
-            #[cfg(target_os = "linux")]
             TrackOrigin::Online(_) => None,
         }
     }

@@ -114,6 +114,7 @@ export component MainWindow inherits Window {
     callback playlist_visibility_changed();
     callback now_playing_visibility_changed();
     callback now_playing_sliding_changed();
+    callback seek_dragging_changed();
     in property <string> version;
     in-out property <int> current_page: 0;
     private property <bool> now-playing-open;
@@ -136,6 +137,7 @@ export component MainWindow inherits Window {
     out property <bool> playlist-visible: root.show-playlist && root.now-playing-visible;
     out property <bool> lyrics-visible: root.now-playing-open && !root.show-playlist;
     private property <int> follow-lyrics-seq: 0;
+    private property <bool> seek-dragging: PlaybackGlobal.seek-dragging;
     private property <color> palette-bg: Palette.background;
     private property <bool> palette-is-dark: root.palette-bg.to-hsv().value < 0.5;
 
@@ -176,6 +178,7 @@ export component MainWindow inherits Window {
     }
     function set-now-playing(open: bool) {
         root.close-collection-picker();
+        PlaybackGlobal.seek-dragging = false;
         if open && root.now-playing-offset == 1 { root.show-playlist = false; }
         root.now-playing-open = open;
         root.sync-now-playing-flags();
@@ -195,6 +198,7 @@ export component MainWindow inherits Window {
     changed playlist-visible => { root.playlist_visibility_changed(); }
     changed now-playing-visible => { root.now_playing_visibility_changed(); }
     changed now-playing-sliding => { root.now_playing_sliding_changed(); }
+    changed seek-dragging => { root.seek_dragging_changed(); }
     changed palette-is-dark => {
         if DisplayGlobal.follow_system_theme {
             Theme.is-dark = root.palette-is-dark;

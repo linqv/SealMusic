@@ -10,19 +10,22 @@ default = ["pipewire"]
 pipewire = ["cpal/pipewire"]
 
 [dependencies]
+base64 = "0.22"
 chrono = "0.4.42"
 env_logger = "0.11.8"
+flate2 = "1"
 home = "0.5.11"
 image = { version = "0.25.8", default-features = false, features = [
     "png",
-    "gif",
     "webp",
-    "bmp",
 ] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 lofty = "0.25.5"
 log = "0.4.28"
+lx-probe = { path = "tools/lx-probe" }
+open = "5.4.0"
 rand = "0.10.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rfd = "0.15"
 rtrb = "0.4.1"
 rodio = { version = "0.23.0", default-features = false, features = [
@@ -35,37 +38,27 @@ rodio = { version = "0.23.0", default-features = false, features = [
     "wav",
 ] }
 serde = { version = "1.0.223", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.11"
 single-instance = "0.3.3"
 slint = { version = "=1.19.1", default-features = false, features = [
     "backend-winit-wayland",
     "raw-window-handle-06",
     "renderer-femtovg",
-    "renderer-software",
     "system-tray",
-    "accessibility",
     "compat-1-2",
     "std",
 ] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 toml = "1.2"
-open = "5.4.0"
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-dark-light = "2"
+url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-base64 = "0.22"
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
-flate2 = "1"
-lx-probe = { path = "tools/lx-probe" }
-serde_json = "1"
-sha2 = "0.11"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 mpris-server = "0.9"
 futures-channel = "0.3"
 futures-lite = "2"
-url = "2"
-tempfile = "3"
 
 [dev-dependencies]
 image = { version = "0.25.8", default-features = false, features = ["jpeg"] }

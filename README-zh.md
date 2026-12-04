@@ -30,11 +30,7 @@ playerctl -p sealmusic position 10+
 
 ## Linux 渲染
 
-SealMusic 在 Wayland 上默认使用 FemtoVG + OpenGL ES，也可通过 `SLINT_BACKEND=winit-femtovg` 显式选择。OpenGL ES 不可用时，完全退出 SealMusic 后可用 Slint 的 CPU 软件渲染重新启动。
-
-```sh
-SLINT_BACKEND=winit-software ./target/release/sealmusic
-```
+SealMusic 在 Wayland 上使用 FemtoVG + OpenGL ES，也可通过 `SLINT_BACKEND=winit-femtovg` 显式选择。构建不包含 Slint 的 CPU 软件渲染，因此需要可用的 OpenGL ES 驱动。
 
 ## 构建与打包
 

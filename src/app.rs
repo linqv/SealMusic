@@ -28,11 +28,12 @@ use crate::{
 };
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
-const PROGRESS_TICK_MS: u64 = 250;
+const PROGRESS_MIN_STEP_SECS: f32 = 0.25;
+const PROGRESS_CLOCK_MARGIN_MS: u64 = 12;
+const SEEK_BAR_MAX_STEPS: f32 = 432.0;
+const NOW_PLAYING_SEEK_BAR_MAX_STEPS: f32 = 324.0;
 const KARAOKE_MIN_TICK_MS: u64 = 16;
-const KARAOKE_MAX_TICK_MS: u64 = 200;
 const LYRIC_MIN_WAIT_MS: u64 = 8;
-const LYRIC_MAX_WAIT_MS: u64 = 1000;
 const WORD_PROGRESS_MAX_STEPS: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,11 +145,40 @@ const INACTIVE_CURSOR: LyricCursor = LyricCursor {
     word_progress: 0.0,
 };
 
-fn wait_delay(pos: f32, next_ts: Option<f32>, max_ms: u64) -> Option<Duration> {
+fn wait_delay(pos: f32, next_ts: Option<f32>) -> Option<Duration> {
     next_ts.map(|ts| {
-        let wait_ms = ((f64::from(ts) - f64::from(pos)) * 1000.0).round() as u64;
-        Duration::from_millis(wait_ms.clamp(LYRIC_MIN_WAIT_MS, max_ms))
+        let wait_ms = ((f64::from(ts) - f64::from(pos)) * 1000.0).round().max(0.0) as u64;
+        Duration::from_millis(wait_ms.max(LYRIC_MIN_WAIT_MS))
     })
+}
+
+fn next_progress_delay(
+    pos: f32,
+    duration: f32,
+    can_seek: bool,
+    now_playing_visible: bool,
+) -> Option<Duration> {
+    if !pos.is_finite() || (duration > 0.0 && pos >= duration) {
+        return None;
+    }
+    let pos = pos.max(0.0);
+    let mut next_ts = pos.floor() + 1.0;
+    if duration > 0.0 {
+        next_ts = next_ts.min(duration);
+    }
+    if can_seek && duration > 0.0 {
+        let steps = if now_playing_visible {
+            NOW_PLAYING_SEEK_BAR_MAX_STEPS
+        } else {
+            SEEK_BAR_MAX_STEPS
+        };
+        let bar_step = (duration / steps).max(PROGRESS_MIN_STEP_SECS);
+        let next_bar_ts = ((pos / bar_step).floor() + 1.0) * bar_step;
+        next_ts = next_ts.min(next_bar_ts.min(duration));
+    }
+    let wait_ms = ((f64::from(next_ts) - f64::from(pos)).max(0.0) * 1000.0).round() as u64
+        + PROGRESS_CLOCK_MARGIN_MS;
+    Some(Duration::from_millis(wait_ms))
 }
 
 fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option<Duration>) {
@@ -170,7 +200,7 @@ fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option
     }
 
     let Some(li) = active_line else {
-        return (INACTIVE_CURSOR, wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS));
+        return (INACTIVE_CURSOR, wait_delay(pos, next_ts));
     };
 
     let line = &timeline[li];
@@ -186,7 +216,7 @@ fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option
                 word_index: -1,
                 word_progress: 0.0,
             },
-            wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS),
+            wait_delay(pos, next_ts),
         );
     }
 
@@ -197,7 +227,7 @@ fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option
                 word_index: line.words.len() as i32,
                 word_progress: 1.0,
             },
-            wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS),
+            wait_delay(pos, next_ts),
         );
     }
 
@@ -214,7 +244,7 @@ fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option
                 word_index: wi as i32,
                 word_progress: 1.0,
             },
-            wait_delay(pos, next_ts, LYRIC_MAX_WAIT_MS),
+            wait_delay(pos, next_ts),
         );
     }
 
@@ -236,7 +266,7 @@ fn resolve_lyric_step(timeline: &[LineTiming], pos: f32) -> (LyricCursor, Option
             word_index: wi as i32,
             word_progress,
         },
-        wait_delay(pos, Some(next_ts.unwrap_or(w.end)), KARAOKE_MAX_TICK_MS),
+        wait_delay(pos, Some(next_ts.unwrap_or(w.end))),
     )
 }
 
@@ -286,59 +316,67 @@ fn sync_active_lyric(ui: &MainWindow, sync: &UiSync, pos: f32) -> Option<Duratio
     delay
 }
 
-fn arm_lyric_timer(ui: &MainWindow, sync: &Rc<UiSync>, delay: Option<Duration>) {
-    let should_run = ui.window().is_visible()
-        && !ui.global::<PlaybackGlobal>().get_paused()
-        && ui.get_lyrics_visible()
+fn tick_playback(ui: &MainWindow, sync: &Rc<UiSync>) {
+    let pos = sync.position_secs();
+    if !ui.get_now_playing_sliding() && !ui.global::<PlaybackGlobal>().get_seek_dragging() {
+        set_progress(&ui.global::<PlaybackGlobal>(), pos);
+    }
+    let lyric_delay = if ui.get_lyrics_visible()
         && !ui.get_now_playing_sliding()
-        && !sync.timeline.borrow().is_empty();
-    let Some(delay) = delay.filter(|_| should_run) else {
-        sync.lyric_timer.stop();
-        return;
+        && !sync.timeline.borrow().is_empty()
+    {
+        Some(sync_active_lyric(ui, sync, pos))
+    } else {
+        Some(None)
     };
-    let weak = ui.as_weak();
-    let sync_ref = Rc::clone(sync);
-    sync.lyric_timer.start(slint::TimerMode::SingleShot, delay, move || {
-        if let Some(ui) = weak.upgrade() {
-            let next = sync_active_lyric(&ui, &sync_ref, sync_ref.position_secs());
-            arm_lyric_timer(&ui, &sync_ref, next);
-        }
-    });
+    sync_timers(ui, sync, lyric_delay);
 }
 
 fn sync_timers(ui: &MainWindow, sync: &Rc<UiSync>, prefetched_delay: Option<Option<Duration>>) {
-    let should_run = ui.window().is_visible() && !ui.global::<PlaybackGlobal>().get_paused();
-    if !should_run {
-        sync.progress_timer.stop();
-        sync.lyric_timer.stop();
+    let window_visible = ui.window().is_visible();
+    let sliding = ui.get_now_playing_sliding();
+    let (duration, can_seek, flowing) = {
+        let s = sync.state.borrow();
+        let active = window_visible
+            && !sliding
+            && s.status == Status::Playing
+            && !s.sink_empty
+            && !s.deferred;
+        let flowing = active && s.clock.as_ref().is_some_and(|c| c.is_flowing_or_arm_wake());
+        (s.duration.as_secs_f32(), s.can_seek(), flowing)
+    };
+    if !flowing {
+        sync.playback_timer.stop();
         return;
     }
-    if !sync.progress_timer.running() {
-        let weak = ui.as_weak();
-        let sync_ref = Rc::clone(sync);
-        sync.progress_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(PROGRESS_TICK_MS),
-            move || {
-                if let Some(ui) = weak.upgrade()
-                    && !ui.get_now_playing_sliding()
-                {
-                    set_progress(&ui.global::<PlaybackGlobal>(), sync_ref.position_secs());
-                }
-            },
-        );
-    }
-    let delay = prefetched_delay.unwrap_or_else(|| {
-        if ui.get_lyrics_visible()
-            && !ui.get_now_playing_sliding()
-            && !sync.timeline.borrow().is_empty()
-        {
-            sync_active_lyric(ui, sync, sync.position_secs())
+    let pos = sync.position_secs();
+    let progress_delay = (!ui.global::<PlaybackGlobal>().get_seek_dragging())
+        .then(|| next_progress_delay(pos, duration, can_seek, ui.get_now_playing_visible()))
+        .flatten();
+    let lyric_delay = prefetched_delay.unwrap_or_else(|| {
+        if ui.get_lyrics_visible() && !sync.timeline.borrow().is_empty() {
+            sync_active_lyric(ui, sync, pos)
         } else {
             None
         }
     });
-    arm_lyric_timer(ui, sync, delay);
+    let delay = match (progress_delay, lyric_delay) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(delay) = delay else {
+        sync.playback_timer.stop();
+        return;
+    };
+    let weak = ui.as_weak();
+    let sync_ref = Rc::clone(sync);
+    sync.playback_timer.start(slint::TimerMode::SingleShot, delay, move || {
+        if let Some(ui) = weak.upgrade() {
+            tick_playback(&ui, &sync_ref);
+        }
+    });
 }
 
 struct ImmutableTracker;
@@ -513,8 +551,6 @@ fn show_window(ui: &MainWindow, sync: &Rc<UiSync>) {
         &sync.controls,
         ui.get_playlist_visible() && ui.window().is_visible(),
     );
-    #[cfg(not(target_os = "linux"))]
-    sync.theme.set_visible(true);
     let pos = sync.position_secs();
     set_progress(&ui.global::<PlaybackGlobal>(), pos);
     refresh_lyrics(ui, sync, pos);
@@ -612,7 +648,6 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
         }
         Event::CollectionSaveFailed => ui.invoke_show_collection_save_error(),
         Event::Results(v) => display.set_search_results(model(v)),
-        #[cfg(target_os = "linux")]
         Event::Catalog(view) => {
             let lx = ui.global::<OnlineGlobal>();
             lx.set_catalog_source(view.source.into());
@@ -624,7 +659,6 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             lx.set_catalog_partial_failure(view.partial_failure);
             lx.set_catalog_rows(model(view.rows));
         }
-        #[cfg(target_os = "linux")]
         Event::Script(script, saved, importing) => {
             let lx = ui.global::<OnlineGlobal>();
             lx.set_active_script(script.as_ref().map(|s| s.id.as_str()).unwrap_or_default().into());
@@ -645,13 +679,11 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
                     .collect::<Vec<_>>(),
             )));
         }
-        #[cfg(target_os = "linux")]
         Event::Loading(label, paused) => {
             let lx = ui.global::<OnlineGlobal>();
             lx.set_loading(label.into());
             lx.set_loading_paused(paused);
         }
-        #[cfg(target_os = "linux")]
         Event::UpdateAlert(alert) => {
             let url = alert.url.unwrap_or_default();
             let message = if url.is_empty() {
@@ -663,7 +695,6 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             ui.set_update_url(url.into());
             ui.invoke_show_source_update();
         }
-        #[cfg(target_os = "linux")]
         Event::OnlineFailure((issue, detail)) => {
             ui.set_operation_error_message(
                 ui.global::<OnlineGlobal>().invoke_issue_text(issue, detail.into()),
@@ -683,121 +714,15 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-mod theme_watcher {
-    use std::{
-        sync::{Arc, Condvar, Mutex},
-        thread,
-        time::Duration,
-    };
-
-    use slint::ComponentHandle;
-
-    use crate::slint_types::{DisplayGlobal, MainWindow};
-
-    struct State {
-        visible: bool,
-        check_now: bool,
-        shutdown: bool,
-    }
-
-    pub struct ThemeWatcher {
-        state: Arc<(Mutex<State>, Condvar)>,
-        handle: Mutex<Option<thread::JoinHandle<()>>>,
-    }
-
-    impl ThemeWatcher {
-        pub fn start(ui_weak: slint::Weak<MainWindow>, check_immediately: bool) -> Self {
-            let state = Arc::new((
-                Mutex::new(State {
-                    visible: true,
-                    check_now: check_immediately,
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            ));
-            let shared = state.clone();
-            let handle = thread::spawn(move || {
-                let (lock, cv) = &*shared;
-                loop {
-                    {
-                        let mut guard = lock.lock().unwrap();
-                        while !guard.shutdown && !guard.visible && !guard.check_now {
-                            guard = cv.wait(guard).unwrap();
-                        }
-                        if guard.shutdown {
-                            break;
-                        }
-                        if guard.check_now {
-                            guard.check_now = false;
-                        } else {
-                            let (g, _) = cv.wait_timeout(guard, Duration::from_secs(2)).unwrap();
-                            if g.shutdown {
-                                break;
-                            }
-                            if !g.visible && !g.check_now {
-                                continue;
-                            }
-                        }
-                    }
-                    let is_light = matches!(dark_light::detect(), Ok(dark_light::Mode::Light));
-                    let weak = ui_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            let display = ui.global::<DisplayGlobal>();
-                            if display.get_follow_system_theme()
-                                && display.get_light_ui() != is_light
-                            {
-                                ui.invoke_set_light_theme(is_light);
-                            }
-                        }
-                    });
-                }
-            });
-            Self {
-                state,
-                handle: Mutex::new(Some(handle)),
-            }
-        }
-
-        pub fn check_now(&self) {
-            let (lock, cv) = &*self.state;
-            lock.lock().unwrap().check_now = true;
-            cv.notify_one();
-        }
-
-        pub fn set_visible(&self, visible: bool) {
-            let (lock, cv) = &*self.state;
-            lock.lock().unwrap().visible = visible;
-            cv.notify_one();
-        }
-
-        pub fn stop(&self) {
-            let (lock, cv) = &*self.state;
-            lock.lock().unwrap().shutdown = true;
-            cv.notify_one();
-            if let Some(handle) = self.handle.lock().unwrap().take() {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-use theme_watcher::ThemeWatcher;
-
 struct UiSync {
     controls: Controls,
     state: RefCell<Arc<PlaybackState>>,
-    progress_timer: slint::Timer,
-    lyric_timer: slint::Timer,
+    playback_timer: slint::Timer,
     timeline: RefCell<Rc<[LineTiming]>>,
     raw_lyrics: RefCell<Arc<[LyricLine]>>,
     liked: RefCell<HashSet<slint::SharedString>>,
     lyrics_projected: Cell<bool>,
     window_hidden: Cell<bool>,
-    #[cfg(not(target_os = "linux"))]
-    theme: ThemeWatcher,
 }
 
 impl UiSync {
@@ -811,7 +736,19 @@ impl UiSync {
 }
 
 thread_local! {
-    static GUI_SYNC: RefCell<Option<Rc<UiSync>>> = const { RefCell::new(None) };
+    static GUI_SYNC: RefCell<Option<(slint::Weak<MainWindow>, Rc<UiSync>)>> =
+        const { RefCell::new(None) };
+}
+
+fn wake_ui_timers() {
+    let _ = slint::invoke_from_event_loop(|| {
+        let entry = GUI_SYNC.with(|cell| cell.borrow().clone());
+        if let Some((weak, sync)) = entry
+            && let Some(ui) = weak.upgrade()
+        {
+            tick_playback(&ui, &sync);
+        }
+    });
 }
 
 fn register_callbacks(
@@ -892,39 +829,35 @@ fn register_callbacks(
         });
     });
 
-    #[cfg(target_os = "linux")]
-    {
-        let lx = ui.global::<OnlineGlobal>();
-        lx.set_available(true);
-        lx.on_is_blank(|q| q.trim().is_empty());
-        on_cmd!(lx, on_search_catalog, |source, q, page| {
-            Cmd::SearchCatalog(source.into(), q.into(), page as u32)
-        });
-        on_cmd!(lx, on_cancel_catalog, || Cmd::CancelCatalog);
-        on_cmd!(lx, on_play_catalog, |id| Cmd::PlayCatalog(TrackId(id)));
-        on_cmd!(lx, on_play_local_source, |id| Cmd::PlayLocalSource(TrackId(id)));
-        on_cmd!(lx, on_select_script, |id| Cmd::SelectScript(id.into()));
-        on_cmd!(lx, on_remove_script, |id| Cmd::RemoveScript(id.into()));
-        on_cmd!(lx, on_enable_script, |enabled| Cmd::EnableScript(enabled));
-        on_cmd!(lx, on_set_quality, |quality| Cmd::SetOnlineQuality(quality.into()));
-        let tx = controls.clone();
-        let weak = ui.as_weak();
-        lx.on_import_script(move || {
-            let mut dialog = rfd::FileDialog::new().add_filter("JavaScript", &["js"]);
-            if let Some(ui) = weak.upgrade() {
-                dialog = dialog.set_parent(&ui.window().window_handle());
-            }
-            if let Some(path) = dialog.pick_file() {
-                tx.send(Cmd::ImportScript(path));
-            }
-        });
-        let tx = controls.clone();
-        ui.on_page_changed(move |page| {
-            if page != 1 {
-                tx.send(Cmd::AbortCatalogSearch);
-            }
-        });
-    }
+    let lx = ui.global::<OnlineGlobal>();
+    lx.on_is_blank(|q| q.trim().is_empty());
+    on_cmd!(lx, on_search_catalog, |source, q, page| {
+        Cmd::SearchCatalog(source.into(), q.into(), page as u32)
+    });
+    on_cmd!(lx, on_cancel_catalog, || Cmd::CancelCatalog);
+    on_cmd!(lx, on_play_catalog, |id| Cmd::PlayCatalog(TrackId(id)));
+    on_cmd!(lx, on_play_local_source, |id| Cmd::PlayLocalSource(TrackId(id)));
+    on_cmd!(lx, on_select_script, |id| Cmd::SelectScript(id.into()));
+    on_cmd!(lx, on_remove_script, |id| Cmd::RemoveScript(id.into()));
+    on_cmd!(lx, on_enable_script, |enabled| Cmd::EnableScript(enabled));
+    on_cmd!(lx, on_set_quality, |quality| Cmd::SetOnlineQuality(quality.into()));
+    let tx = controls.clone();
+    let weak = ui.as_weak();
+    lx.on_import_script(move || {
+        let mut dialog = rfd::FileDialog::new().add_filter("JavaScript", &["js"]);
+        if let Some(ui) = weak.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        if let Some(path) = dialog.pick_file() {
+            tx.send(Cmd::ImportScript(path));
+        }
+    });
+    let tx = controls.clone();
+    ui.on_page_changed(move |page| {
+        if page != 1 {
+            tx.send(Cmd::AbortCatalogSearch);
+        }
+    });
 
     let tx = controls.clone();
     let weak = ui.as_weak();
@@ -942,20 +875,12 @@ fn register_callbacks(
             log::warn!("Language: {e:?}");
         }
     });
-    #[cfg(target_os = "linux")]
-    {
-        let weak = ui.as_weak();
-        ui.on_set_follow_system_theme(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.invoke_follow_system_palette();
-            }
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let sync_ref = Rc::clone(sync);
-        ui.on_set_follow_system_theme(move || sync_ref.theme.check_now());
-    }
+    let weak = ui.as_weak();
+    ui.on_set_follow_system_theme(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.invoke_follow_system_palette();
+        }
+    });
     let weak = ui.as_weak();
     let sync_ref = Rc::clone(sync);
     ui.on_lyrics_visibility_changed(move || {
@@ -1000,6 +925,16 @@ fn register_callbacks(
             sync_timers(&ui, &sync_ref, delay);
         }
     });
+    let weak = ui.as_weak();
+    let sync_ref = Rc::clone(sync);
+    ui.on_seek_dragging_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            if !ui.global::<PlaybackGlobal>().get_seek_dragging() && !ui.get_now_playing_sliding() {
+                set_progress(&ui.global::<PlaybackGlobal>(), sync_ref.position_secs());
+            }
+            sync_timers(&ui, &sync_ref, None);
+        }
+    });
     let sync_ref = Rc::clone(sync);
     ui.on_prev_lyric_time(move || {
         prev_lyric_target(&sync_ref.timeline.borrow(), sync_ref.position_secs())
@@ -1014,10 +949,7 @@ fn register_callbacks(
     let sync_ref = Rc::clone(sync);
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
-        sync_ref.progress_timer.stop();
-        sync_ref.lyric_timer.stop();
-        #[cfg(not(target_os = "linux"))]
-        sync_ref.theme.set_visible(false);
+        sync_ref.playback_timer.stop();
         let run_hidden = can_run_hidden.load(Ordering::Acquire);
         if let Some(ui) = weak.upgrade() {
             set_playlist_projection(&ui, &sync_ref.controls, false);
@@ -1073,13 +1005,7 @@ fn select_renderer() -> Result<(), slint::PlatformError> {
         "" | "winit" | "femtovg" | "winit-femtovg" => {
             winit().renderer_name("femtovg".into()).require_opengl_es().select()
         }
-        "sw" | "software" | "winit-sw" | "winit-software" => {
-            winit().renderer_name("software".into()).select()
-        }
-        _ => Err(format!(
-            "Unsupported SLINT_BACKEND value {backend:?}. Use winit-femtovg or winit-software."
-        )
-        .into()),
+        _ => Err(format!("Unsupported SLINT_BACKEND value {backend:?}. Use winit-femtovg.").into()),
     }
 }
 
@@ -1102,20 +1028,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     display.set_song_dir(cfg.song_dir.display().to_shared_string());
     display.set_follow_system_theme(cfg.follow_system_theme);
     ui.global::<Theme>().set_cover_recoloring(cfg.cover_recoloring);
-    #[cfg(target_os = "linux")]
-    {
-        let lx = ui.global::<OnlineGlobal>();
-        lx.set_quality(cfg.online_quality.as_str().into());
-        lx.set_search_source(cfg.online_search_source.as_str().into());
-    }
-    #[cfg(target_os = "linux")]
+    let lx = ui.global::<OnlineGlobal>();
+    lx.set_quality(cfg.online_quality.as_str().into());
+    lx.set_search_source(cfg.online_search_source.as_str().into());
     if cfg.follow_system_theme {
         ui.invoke_follow_system_palette();
     } else {
         ui.invoke_set_light_theme(cfg.light_ui);
     }
-    #[cfg(not(target_os = "linux"))]
-    ui.invoke_set_light_theme(cfg.light_ui);
     display.set_app_font_family(
         if cfg!(windows) {
             "Microsoft YaHei UI"
@@ -1134,22 +1054,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let sync = Rc::new(UiSync {
         controls: controls.clone(),
         state: RefCell::new(Arc::new(PlaybackState::default())),
-        progress_timer: slint::Timer::default(),
-        lyric_timer: slint::Timer::default(),
+        playback_timer: slint::Timer::default(),
         timeline: RefCell::new(Rc::from([])),
         raw_lyrics: RefCell::new(Arc::from([])),
         liked: RefCell::new(HashSet::new()),
         lyrics_projected: Cell::new(false),
         window_hidden: Cell::new(false),
-        #[cfg(not(target_os = "linux"))]
-        theme: ThemeWatcher::start(ui.as_weak(), cfg.follow_system_theme),
     });
-    GUI_SYNC.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&sync)));
+    GUI_SYNC.with(|cell| *cell.borrow_mut() = Some((ui.as_weak(), Rc::clone(&sync))));
+    player::set_ui_waker(wake_ui_timers);
     register_callbacks(&ui, tray.as_ref(), can_run_hidden.clone(), &sync);
     #[cfg(target_os = "linux")]
     let (desktop, service) =
         crate::integrations::mpris::start(controls.clone(), shared.clone(), can_run_hidden);
-    let weak = ui.as_weak();
     let mut scroll_y = Some(cfg.gallery_viewport_y);
     let worker = player::start(cfg, shared, rx, move |event| {
         #[cfg(target_os = "linux")]
@@ -1161,10 +1078,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
-        let weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            let sync = GUI_SYNC.with(|cell| cell.borrow().clone());
-            if let Some(sync) = sync
+            let entry = GUI_SYNC.with(|cell| cell.borrow().clone());
+            if let Some((weak, sync)) = entry
                 && let Some(ui) = weak.upgrade()
             {
                 apply(&ui, event, &sync);
@@ -1186,8 +1102,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if service.join().is_err() {
         log::warn!("MPRIS worker failed");
     }
-    #[cfg(not(target_os = "linux"))]
-    sync.theme.stop();
     GUI_SYNC.with(|cell| cell.borrow_mut().take());
     cfg.lang = display.get_lang().into();
     cfg.light_ui = display.get_light_ui();
@@ -1196,10 +1110,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     cfg.current_page = ui.get_current_page();
     cfg.sidebar_expanded = ui.get_sidebar_expanded();
     cfg.gallery_viewport_y = display.get_gallery_viewport_y();
-    #[cfg(target_os = "linux")]
-    {
-        cfg.online_search_source = ui.global::<OnlineGlobal>().get_search_source().into();
-    }
+    cfg.online_search_source = ui.global::<OnlineGlobal>().get_search_source().into();
     cfg.save()?;
     run?;
     Ok(())
@@ -1210,9 +1121,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        KARAOKE_MAX_TICK_MS, KARAOKE_MIN_TICK_MS, KaraokeText, LYRIC_MAX_WAIT_MS,
-        LYRIC_MIN_WAIT_MS, LineTiming, LyricCursor, WORD_PROGRESS_MAX_STEPS, WordSpan,
-        next_lyric_target, prev_lyric_target, resolve_lyric_step,
+        KARAOKE_MIN_TICK_MS, KaraokeText, LYRIC_MIN_WAIT_MS, LineTiming, LyricCursor,
+        WORD_PROGRESS_MAX_STEPS, WordSpan, next_lyric_target, next_progress_delay,
+        prev_lyric_target, resolve_lyric_step,
     };
 
     fn plain_line(start: f32, end: f32) -> LineTiming {
@@ -1285,7 +1196,7 @@ mod tests {
         let step = |pos| resolve_lyric_step(&timeline, pos);
 
         assert_eq!(step(0.5), (cursor(-1, -1, 0.0), Some(Duration::from_millis(500))));
-        assert_eq!(step(1.2), (cursor(0, -1, 0.0), Some(Duration::from_millis(LYRIC_MAX_WAIT_MS))));
+        assert_eq!(step(1.2), (cursor(0, -1, 0.0), Some(Duration::from_millis(2800))));
         assert_eq!(step(3.7).1, Some(Duration::from_millis(300)));
         assert_eq!(step(5.0), (cursor(1, -1, 0.0), Some(Duration::from_millis(200))));
 
@@ -1296,15 +1207,32 @@ mod tests {
         assert_eq!(mid_delay, Some(Duration::from_millis(KARAOKE_MIN_TICK_MS)));
         assert_eq!(step(5.59).1, Some(Duration::from_millis(10.max(LYRIC_MIN_WAIT_MS))));
 
-        // Sustained 2.4s word adapts delay between min and max tick; gaps and post-sweep sleep.
+        // Sustained 2.4s word wakes directly at the next step boundary; gaps and post-sweep sleep full duration.
         let (_, sustained_delay) = step(6.46);
         assert!(
-            (Duration::from_millis(85)..=Duration::from_millis(KARAOKE_MAX_TICK_MS))
+            (Duration::from_millis(85)..=Duration::from_millis(95))
                 .contains(&sustained_delay.unwrap())
         );
         assert_eq!(step(5.65), (cursor(1, 0, 1.0), Some(Duration::from_millis(150))));
-        assert_eq!(step(9.5), (cursor(1, 3, 1.0), Some(Duration::from_millis(LYRIC_MAX_WAIT_MS))));
+        assert_eq!(step(9.5), (cursor(1, 3, 1.0), Some(Duration::from_millis(2500))));
         assert_eq!(step(12.5).1, None);
+    }
+
+    #[test]
+    fn progress_deadline_sleeps_until_next_second_or_seek_bar_step() {
+        // Non-seekable or unknown-duration streams wake only on whole-second boundaries (+ margin).
+        assert_eq!(next_progress_delay(0.0, 0.0, false, false), Some(Duration::from_millis(1012)));
+        assert_eq!(next_progress_delay(4.3, 180.0, false, true), Some(Duration::from_millis(712)));
+
+        // Long 600s track on NowPlaying (324px -> ~1.85s/px): whole-second boundary (1.0s) wins.
+        assert_eq!(next_progress_delay(0.0, 600.0, true, true), Some(Duration::from_millis(1012)));
+
+        // 240s track on NowPlaying (240 / 324 ~= 0.7407s/px): pixel step wakes once before 1.0s.
+        let first = next_progress_delay(0.0, 240.0, true, true).unwrap();
+        assert!((Duration::from_millis(750)..=Duration::from_millis(756)).contains(&first));
+
+        // Past or at track end schedules no further wakeups.
+        assert_eq!(next_progress_delay(240.0, 240.0, true, false), None);
     }
 
     #[test]

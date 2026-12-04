@@ -638,7 +638,7 @@ export component SettingsPanel inherits Rectangle {
                 }
             }
 
-            if OnlineGlobal.available: SettingsSection {
+            SettingsSection {
                 title: @tr("Online");
 
                 SettingsRow {
@@ -818,7 +818,7 @@ export component SettingsPanel inherits Rectangle {
                 }
             }
 
-            if OnlineGlobal.available: VerticalLayout {
+            VerticalLayout {
                 spacing: 8px;
 
                 HorizontalLayout {

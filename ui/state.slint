@@ -3,6 +3,7 @@ import { LoopMode, LyricItem, SongInfo, SortKey } from "types.slint";
 // === Group 1: Audio playback engine state ===
 export global PlaybackGlobal {
     in property <bool> can-seek;
+    in-out property <bool> seek-dragging;
     in property <float> progress;
     in property <int> progress_secs;
     in property <float> duration;

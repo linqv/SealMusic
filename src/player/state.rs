@@ -126,15 +126,10 @@ pub enum PlaybackEvent {
     CollectionSaveFailed,
     Results(Arc<[Arc<Track>]>),
     Error(String),
-    #[cfg(target_os = "linux")]
     Catalog(super::online::CatalogView),
-    #[cfg(target_os = "linux")]
     Script(Option<crate::online::Script>, Vec<crate::online::Script>, bool),
-    #[cfg(target_os = "linux")]
     UpdateAlert(lx_probe::UpdateAlert),
-    #[cfg(target_os = "linux")]
     OnlineFailure(crate::online::Failure),
-    #[cfg(target_os = "linux")]
     Loading(String, bool),
     #[cfg(target_os = "linux")]
     Raise,
@@ -176,7 +171,6 @@ impl Queue {
         self.forward.retain(|id| self.index_by_id.contains_key(id));
         self.empty_tracks.retain(|id| self.index_by_id.contains_key(id));
     }
-    #[cfg(target_os = "linux")]
     pub fn remove_track(&mut self, id: &TrackId) {
         if !self.index_by_id.contains_key(id) {
             return;
@@ -186,7 +180,6 @@ impl Queue {
         self.invalidate_playlist();
         self.reindex();
     }
-    #[cfg(target_os = "linux")]
     pub fn upsert(&mut self, track: Arc<Track>) {
         self.invalidate_playlist();
         if let Some(&i) = self.index_by_id.get(&track.id) {

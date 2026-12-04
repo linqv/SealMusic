@@ -116,8 +116,8 @@ export component SearchPanel inherits Rectangle {
     private property <bool> catalog: OnlineGlobal.catalog-page > 0
         && OnlineGlobal.catalog-query == DisplayGlobal.search_query
         && OnlineGlobal.catalog-source == OnlineGlobal.search-source;
-    private property <bool> can-search-online: OnlineGlobal.available
-        && !OnlineGlobal.is-blank(DisplayGlobal.search_query) && !(root.catalog && OnlineGlobal.catalog-busy);
+    private property <bool> can-search-online: !OnlineGlobal.is-blank(DisplayGlobal.search_query)
+        && !(root.catalog && OnlineGlobal.catalog-busy);
     callback search(string);
     callback play-song(SongInfo);
 
@@ -168,12 +168,12 @@ export component SearchPanel inherits Rectangle {
                         font-size: 13px;
 
                         edited => {
-                            if OnlineGlobal.available { OnlineGlobal.cancel-catalog(); }
+                            OnlineGlobal.cancel-catalog();
                             root.search(self.text);
                         }
                         accepted => { root.search-online(); }
                     }
-                    if OnlineGlobal.available: HorizontalLayout {
+                    HorizontalLayout {
                         spacing: 6px;
                         Button {
                             text: @tr("Search online");

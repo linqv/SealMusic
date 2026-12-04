@@ -48,14 +48,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             .filter(|t| &t.id == id)
             .cloned()
             .or_else(|| self.find_library_track(id))
-            .or_else(|| {
-                #[cfg(target_os = "linux")]
-                {
-                    self.online.find_track(id)
-                }
-                #[cfg(not(target_os = "linux"))]
-                None
-            })
+            .or_else(|| self.online.find_track(id))
             .or_else(|| self.find_collection_track(self.cfg.selected_collection, id))
     }
 
