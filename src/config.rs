@@ -25,7 +25,7 @@ pub(crate) fn save_toml(
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Config {
-    pub song_dir: PathBuf,
+    pub song_dirs: Vec<PathBuf>,
     pub current_song_path: Option<PathBuf>,
     pub lx_script: Option<crate::online::Script>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -52,7 +52,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            song_dir: home::home_dir().unwrap_or_default().join("Music"),
+            song_dirs: vec![home::home_dir().unwrap_or_default().join("Music")],
             current_song_path: None,
             lx_script: None,
             lx_saved_scripts: Vec::new(),
@@ -80,7 +80,12 @@ impl Default for Config {
 
 impl Config {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        let table: toml::Table = toml::from_str(text)?;
+        let mut table: toml::Table = toml::from_str(text)?;
+        if !table.contains_key("song_dirs")
+            && let Some(dir) = table.remove("song_dir")
+        {
+            table.insert("song_dirs".into(), toml::Value::Array(vec![dir]));
+        }
         let legacy_mode = table.get("play_mode").and_then(|v| v.as_str()).map(str::to_owned);
         let has_loop_mode = table.contains_key("loop_mode");
         let has_shuffle = table.contains_key("shuffle");
@@ -108,9 +113,8 @@ impl Config {
             cfg.progress = 0.;
         }
         cfg.current_page = cfg.current_page.clamp(0, 3);
-        if cfg.current_page == 2 {
-            cfg.current_page = 0;
-        }
+        let mut seen = std::collections::HashSet::new();
+        cfg.song_dirs.retain(|dir| seen.insert(dir.clone()));
         if !crate::online::is_quality(&cfg.online_quality) {
             cfg.online_quality = crate::online::DEFAULT_QUALITY.into();
         }
@@ -141,6 +145,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn music_folders_migrate_and_round_trip() {
+        let cfg = Config::parse("song_dir='/old'").unwrap();
+        assert_eq!(cfg.song_dirs, [PathBuf::from("/old")]);
+        let mut cfg = Config::parse("song_dirs=['/a','/b','/a']\ncurrent_page=2").unwrap();
+        assert_eq!(cfg.song_dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(cfg.current_page, 2);
+        cfg.song_dirs.clear();
+        assert!(Config::parse(&toml::to_string(&cfg).unwrap()).unwrap().song_dirs.is_empty());
+    }
+
     #[test]
     fn imports_legacy_modes_and_about_without_overwriting_other_fields() {
         for (mode, looping, shuffle) in [

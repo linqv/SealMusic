@@ -61,19 +61,29 @@ msgctxt "SearchPanel"
 msgid "{} result(s) found"
 msgstr ""
 
-#: ui/settings_panel.slint:619
-msgctxt "SettingsPanel"
-msgid "Playback"
+#: ui/sidebar.slint:147
+msgctxt "Sidebar"
+msgid "Local music"
 msgstr ""
 
-#: ui/settings_panel.slint:624
-msgctxt "SettingsPanel"
-msgid "Music directory"
+#: ui/search_panel.slint:148
+msgctxt "LocalMusicPanel"
+msgid "Local music"
 msgstr ""
 
-#: ui/settings_panel.slint:629
-msgctxt "SettingsPanel"
-msgid "Browse..."
+#: ui/search_panel.slint:156
+msgctxt "LocalMusicPanel"
+msgid "Rescan"
+msgstr ""
+
+#: ui/search_panel.slint:161
+msgctxt "LocalMusicPanel"
+msgid "Add folders…"
+msgstr ""
+
+#: ui/search_panel.slint:185
+msgctxt "LocalMusicPanel"
+msgid "Remove"
 msgstr ""
 
 #: ui/settings_panel.slint:741
@@ -481,8 +491,8 @@ msgctxt "SongListView"
 msgid "Find songs"
 msgstr ""
 
-#: ui/search_panel.slint:304
-msgctxt "SearchPanel"
+#: ui/search_panel.slint:129
+msgctxt "LibraryList"
 msgid "No local songs found."
 msgstr ""
 

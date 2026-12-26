@@ -1,5 +1,4 @@
 use std::{
-    io,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -18,7 +17,7 @@ const WORKER_STACK_BYTES: usize = 512 * 1024;
 
 pub struct Scan {
     pub id: u64,
-    pub dir: PathBuf,
+    pub dirs: Vec<PathBuf>,
     pub startup: bool,
 }
 
@@ -28,7 +27,7 @@ pub enum Details {
 }
 
 pub enum Completion {
-    Scan(Scan, io::Result<Vec<Arc<Track>>>),
+    Scan(Scan, Vec<Arc<Track>>),
     LocalDetails(u64, TrackId, TrackDetails),
     RestoredCover(TrackId, Arc<CoverSource>, TrackDetails),
 }
@@ -118,7 +117,7 @@ impl MediaJobs {
     pub fn new(controls: WeakControls) -> Self {
         Self {
             scan: OnDemandWorker::new(controls.clone(), |scan: Scan| {
-                let tracks = scan::scan(&scan.dir);
+                let tracks = scan::scan_folders(&scan.dirs);
                 Completion::Scan(scan, tracks)
             }),
             details: OnDemandWorker::new(controls, |details| match details {

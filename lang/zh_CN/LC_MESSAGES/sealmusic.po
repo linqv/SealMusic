@@ -62,20 +62,30 @@ msgctxt "SearchPanel"
 msgid "{} result(s) found"
 msgstr "找到 {} 个结果"
 
-#: ui/settings_panel.slint:619
-msgctxt "SettingsPanel"
-msgid "Playback"
-msgstr "播放"
+#: ui/sidebar.slint:147
+msgctxt "Sidebar"
+msgid "Local music"
+msgstr "本地音乐"
 
-#: ui/settings_panel.slint:624
-msgctxt "SettingsPanel"
-msgid "Music directory"
-msgstr "音乐文件夹"
+#: ui/search_panel.slint:148
+msgctxt "LocalMusicPanel"
+msgid "Local music"
+msgstr "本地音乐"
 
-#: ui/settings_panel.slint:629
-msgctxt "SettingsPanel"
-msgid "Browse..."
-msgstr "浏览..."
+#: ui/search_panel.slint:156
+msgctxt "LocalMusicPanel"
+msgid "Rescan"
+msgstr "重新扫描"
+
+#: ui/search_panel.slint:161
+msgctxt "LocalMusicPanel"
+msgid "Add folders…"
+msgstr "添加文件夹…"
+
+#: ui/search_panel.slint:185
+msgctxt "LocalMusicPanel"
+msgid "Remove"
+msgstr "移除"
 
 #: ui/settings_panel.slint:741
 msgctxt "SettingsPanel"
@@ -482,8 +492,8 @@ msgctxt "SongListView"
 msgid "Find songs"
 msgstr "查找歌曲"
 
-#: ui/search_panel.slint:304
-msgctxt "SearchPanel"
+#: ui/search_panel.slint:129
+msgctxt "LibraryList"
 msgid "No local songs found."
 msgstr "未找到本地歌曲。"
 

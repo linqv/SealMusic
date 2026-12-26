@@ -691,8 +691,12 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             };
             sync_timers(ui, sync, delay);
         }
-        Event::Library(dir, key, asc, tracks) => {
-            display.set_song_dir(dir.display().to_shared_string());
+        Event::Folders(dirs) => {
+            display.set_song_dirs(slint::ModelRc::new(slint::VecModel::from(
+                dirs.iter().map(|dir| dir.display().to_shared_string()).collect::<Vec<_>>(),
+            )));
+        }
+        Event::Library(key, asc, tracks) => {
             display.set_sort_key(key.into());
             display.set_sort_ascending(asc);
             display.set_library_songs(model(tracks));
@@ -983,13 +987,15 @@ fn register_callbacks(
 
     let tx = controls.clone();
     let weak = ui.as_weak();
-    ui.on_select_song_dir(move || {
+    on_cmd!(ui, on_remove_folder, |path| Cmd::RemoveFolder(path.as_str().into()));
+    on_cmd!(ui, on_rescan_folders, || Cmd::Refresh);
+    ui.on_add_folders(move || {
         let mut dialog = rfd::FileDialog::new();
         if let Some(ui) = weak.upgrade() {
             dialog = dialog.set_parent(&ui.window().window_handle());
         }
-        if let Some(dir) = dialog.pick_folder() {
-            tx.send(Cmd::Refresh(dir));
+        if let Some(dirs) = dialog.pick_folders() {
+            tx.send(Cmd::AddFolders(dirs));
         }
     });
     ui.on_set_lang(|lang| {
@@ -1107,13 +1113,7 @@ fn register_callbacks(
     on_cmd!(tray, on_stop, || Cmd::Stop);
     on_cmd!(tray, on_next, || Cmd::Next);
     on_cmd!(tray, on_previous, || Cmd::Previous);
-    let tx = controls.clone();
-    let weak = ui.as_weak();
-    tray.on_rescan_songs(move || {
-        if let Some(ui) = weak.upgrade() {
-            tx.send(Cmd::Refresh(ui.global::<DisplayGlobal>().get_song_dir().as_str().into()));
-        }
-    });
+    on_cmd!(tray, on_rescan_songs, || Cmd::Refresh);
     tray.on_exit_app(|| {
         let _ = slint::quit_event_loop();
     });
@@ -1147,7 +1147,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let display = ui.global::<DisplayGlobal>();
     display.set_lang(cfg.lang.as_str().into());
     let _ = slint::select_bundled_translation(&cfg.lang);
-    display.set_song_dir(cfg.song_dir.display().to_shared_string());
     display.set_follow_system_theme(cfg.follow_system_theme);
     ui.global::<Theme>().set_cover_recoloring(cfg.cover_recoloring);
     let lx = ui.global::<OnlineGlobal>();

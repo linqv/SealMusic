@@ -1,6 +1,6 @@
 # SealMusic
 
-A local music player built with Rust, Rodio and Slint. Choose a music directory in Settings to scan its MP3, FLAC, WAV, OGG and M4A files. M4A playback supports DRM-free AAC-LC and ALAC. Double-click a song in Collections or Search to play it. Metadata is read-only. The lyrics page supports embedded timed lyrics and UTF-8 sidecar files with the same basename and the extension `.lrc`.
+A local music player built with Rust, Rodio and Slint. Open Local music in the sidebar to add one or more folders and scan them for MP3, FLAC, WAV, OGG and M4A files. Removing a folder leaves its files untouched. M4A playback supports DRM-free AAC-LC and ALAC. Double-click a song in Collections or Search to play it. Metadata is read-only. The lyrics page supports embedded timed lyrics and UTF-8 sidecar files with the same basename and the extension `.lrc`.
 
 SealMusic is a fork of [Zeedle](https://github.com/Jordan-Haidee/zeedle), licensed under GPL-3.0.
 

@@ -112,6 +112,89 @@ component SearchResultRow inherits Rectangle {
     }
 }
 
+component LibraryList inherits Rectangle {
+    in property <[SongInfo]> songs: DisplayGlobal.library_songs;
+    in property <bool> searching;
+    callback play-song(SongInfo);
+    vertical-stretch: 1;
+
+    if root.songs.length > 0: ListView {
+        for item[index] in root.songs: SearchResultRow {
+            info: item;
+            number: index + 1;
+            playing: item.id == DisplayGlobal.current_song.id;
+            play => { root.play-song(item); }
+        }
+    }
+    if !root.searching && root.songs.length == 0: Text {
+        text: @tr("No local songs found.");
+        color: Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component LocalMusicPanel inherits Rectangle {
+    callback add-folders();
+    callback remove-folder(string);
+    callback rescan();
+    callback play-song(SongInfo);
+    background: Theme.surface;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 16px;
+            padding-right: 48px;
+            spacing: 8px;
+            Text {
+                text: @tr("Local music");
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            Button {
+                text: @tr("Rescan");
+                enabled: DisplayGlobal.song_dirs.length > 0;
+                clicked => { root.rescan(); }
+            }
+            Button {
+                text: @tr("Add folders…");
+                primary: true;
+                clicked => { root.add-folders(); }
+            }
+        }
+        if DisplayGlobal.song_dirs.length > 0: ListView {
+            height: min(3, DisplayGlobal.song_dirs.length) * 40px;
+            for path in DisplayGlobal.song_dirs: HorizontalLayout {
+                height: 40px;
+                padding-left: 16px;
+                padding-right: 24px;
+                spacing: 12px;
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: path;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    Tooltip { text: @markdown("\{path}"); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Remove");
+                        clicked => { root.remove-folder(path); }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.divider; }
+        LibraryList { play-song(item) => { root.play-song(item); } }
+    }
+}
+
 export component SearchPanel inherits Rectangle {
     private property <bool> catalog: OnlineGlobal.catalog-page > 0
         && OnlineGlobal.catalog-query == DisplayGlobal.search_query
@@ -294,24 +377,10 @@ export component SearchPanel inherits Rectangle {
             }
 
             // Results list
-            if !root.catalog && (DisplayGlobal.search_query != "" || DisplayGlobal.library_songs.length > 0): ListView {
-                horizontal-stretch: 1;
-                vertical-stretch: 1;
-
-                for item[index] in DisplayGlobal.search_query == "" ? DisplayGlobal.library_songs : DisplayGlobal.search_results: SearchResultRow {
-                    info: item;
-                    number: index + 1;
-                    playing: item.id == DisplayGlobal.current_song.id;
-                    play => { root.play-song(item); }
-                }
-            }
-
-            if DisplayGlobal.search_query == "" && DisplayGlobal.library_songs.length == 0: Text {
-                text: @tr("No local songs found.");
-                color: Theme.text-secondary;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                vertical-stretch: 1;
+            if !root.catalog: LibraryList {
+                searching: DisplayGlobal.search_query != "";
+                songs: self.searching ? DisplayGlobal.search_results : DisplayGlobal.library_songs;
+                play-song(item) => { root.play-song(item); }
             }
         }
     }

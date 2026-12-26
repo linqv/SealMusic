@@ -60,6 +60,21 @@ fn scan_parallel(paths: &[PathBuf]) -> Vec<Arc<Track>> {
     })
 }
 
+pub fn scan_folders(dirs: &[PathBuf]) -> Vec<Arc<Track>> {
+    let mut tracks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
+        match scan(dir) {
+            Ok(folder) => tracks.extend(folder),
+            Err(err) => log::warn!("Scanning {}: {err}", dir.display()),
+        }
+    }
+    tracks
+}
+
 pub fn scan(dir: &Path) -> std::io::Result<Vec<Arc<Track>>> {
     let paths = audio_paths(dir)?;
     if paths.len() < 32 {
@@ -179,41 +194,5 @@ mod tests {
         assert_eq!(search("周杰伦", &unicode)[0].id.as_str(), "cjk");
         assert_eq!(search("über", &unicode)[0].id.as_str(), "accent");
         assert_eq!(search("BJÖRK", &unicode)[0].id.as_str(), "accent");
-    }
-}
-
-#[cfg(test)]
-mod benchmarks {
-    use std::time::Instant;
-
-    use super::*;
-    /// Run on an explicitly selected, read-only fixture library.
-    #[test]
-    #[ignore = "set SEALMUSIC_BENCH_DIR to a directory of audio files"]
-    fn measure_library() {
-        let dir = PathBuf::from(
-            std::env::var_os("SEALMUSIC_BENCH_DIR").expect("set SEALMUSIC_BENCH_DIR"),
-        );
-        let paths = audio_paths(&dir).unwrap();
-        for run in 0..6 {
-            for parallel in [run % 2 == 0, run % 2 != 0] {
-                let start = Instant::now();
-                let mut songs: Vec<_> = if parallel {
-                    scan_parallel(&paths)
-                } else {
-                    paths.iter().filter_map(|p| read_track(p)).collect()
-                };
-                let read = start.elapsed();
-                sort(&mut songs, SortKey::Title, true);
-                let sorted = start.elapsed();
-                std::hint::black_box(search("0", &songs));
-                println!(
-                    "run={run} songs={} parallel={parallel} read={read:?} sort={:?} search={:?}",
-                    songs.len(),
-                    sorted - read,
-                    start.elapsed() - sorted
-                );
-            }
-        }
     }
 }

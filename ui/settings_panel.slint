@@ -55,7 +55,6 @@ component SettingsDivider inherits Rectangle {
 component SettingsRowLabel inherits VerticalLayout {
     in property <string> title;
     in property <string> description;
-    in property <bool> elide-description;
 
     horizontal-stretch: 1;
     min-width: 0px;
@@ -70,41 +69,17 @@ component SettingsRowLabel inherits VerticalLayout {
         wrap: word-wrap;
     }
 
-    if root.description != "" && !root.elide-description: Text {
+    if root.description != "": Text {
         text: root.description;
         font-size: 12px;
         color: Theme.is-dark ? Theme.text.with-alpha(0.65) : Theme.text.with-alpha(0.58);
         wrap: word-wrap;
-    }
-
-    if root.description != "" && root.elide-description: Rectangle {
-        height: elided-desc.preferred-height;
-
-        elided-desc := Text {
-            width: 100%;
-            text: root.description;
-            font-size: 12px;
-            color: Theme.is-dark ? Theme.text.with-alpha(0.65) : Theme.text.with-alpha(0.58);
-            overflow: elide;
-        }
-
-        Tooltip {
-            VerticalLayout {
-                padding: 6px;
-                Text {
-                    text: root.description;
-                    color: Theme.text;
-                    font-size: 12px;
-                }
-            }
-        }
     }
 }
 
 component SettingsRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> description;
-    in property <bool> elide-description;
 
     padding-left: 20px;
     padding-right: 20px;
@@ -115,7 +90,6 @@ component SettingsRow inherits HorizontalLayout {
     SettingsRowLabel {
         title: root.title;
         description: root.description;
-        elide-description: root.elide-description;
     }
 
     VerticalLayout {
@@ -581,7 +555,6 @@ export component SettingsPanel inherits Rectangle {
     callback set_follow_system_theme();
     callback set_light_theme(bool);
     callback open-upstream();
-    callback select_song_dir();
 
     private property <string> expanded-script;
     private property <string> unnamed-script-label: @tr("Unnamed source");
@@ -619,23 +592,6 @@ export component SettingsPanel inherits Rectangle {
                 font-size: 20px;
                 font-weight: 600;
                 color: Theme.text;
-            }
-
-            SettingsSection {
-                title: @tr("Playback");
-
-                SettingsRow {
-                    title: @tr("Music directory");
-                    description: DisplayGlobal.song_dir;
-                    elide-description: true;
-
-                    SettingsButton {
-                        text: @tr("Browse...");
-                        has-icon: true;
-                        icon: IconSet.FolderOpen;
-                        clicked => { root.select_song_dir(); }
-                    }
-                }
             }
 
             SettingsSection {

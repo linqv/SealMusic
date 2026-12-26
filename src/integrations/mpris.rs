@@ -822,7 +822,7 @@ mod tests {
         let can_run_hidden = Arc::new(AtomicBool::new(false));
         let (desktop, service) = start(controls.clone(), shared.clone(), can_run_hidden.clone());
         let cfg = Config {
-            song_dir: dir.path().to_path_buf(),
+            song_dirs: vec![dir.path().to_path_buf()],
             ..Default::default()
         };
         let worker = crate::player::spawn_test_worker(cfg, shared, rx, move |event| {
@@ -969,7 +969,7 @@ mod tests {
         let mut platforms = std::collections::BTreeMap::new();
         platforms.insert("wy".into(), vec!["128k".into()]);
         let online_cfg = Config {
-            song_dir: empty_dir.path().to_path_buf(),
+            song_dirs: vec![empty_dir.path().to_path_buf()],
             current_online: Some(sample_online_ref()),
             lx_script: Some(crate::online::Script {
                 id: "0".repeat(64),

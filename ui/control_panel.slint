@@ -126,7 +126,7 @@ component VolumeButton inherits PlaybackButton {
                     orientation: vertical;
                     accessible-label: root.label;
                     value <=> root.volume;
-                    released(v) => { PlaybackGlobal.change-volume(v); }
+                    changed(v) => { PlaybackGlobal.change-volume(v); }
                 }
             }
         }

@@ -9,12 +9,13 @@ mod output;
 pub mod state;
 
 #[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::{
     Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::{
-    path::PathBuf,
     sync::{Arc, mpsc::RecvTimeoutError},
     thread,
     time::{Duration, Instant},
@@ -187,7 +188,7 @@ fn run_worker(
     };
     core.collection_event();
     core.likes_event();
-    core.request_scan(core.cfg.song_dir.clone(), true);
+    core.request_scan(true);
     core.script_event();
     core.broadcast();
     let rx = inbox.rx;
@@ -380,7 +381,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
     fn library_event(&mut self) {
         (self.publish)(Event::Library(
-            self.cfg.song_dir.clone(),
             self.cfg.sort_key,
             self.cfg.sort_ascending,
             self.tracks.clone(),
@@ -432,24 +432,19 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         }
         Ok(())
     }
-    fn request_scan(&mut self, dir: PathBuf, startup: bool) {
+    fn request_scan(&mut self, startup: bool) {
+        (self.publish)(Event::Folders(self.cfg.song_dirs.clone()));
         self.scan_id += 1;
         let request = jobs::Scan {
             id: self.scan_id,
-            dir,
+            dirs: self.cfg.song_dirs.clone(),
             startup,
         };
         self.jobs.scan.send(request);
     }
 
-    fn apply_scan(
-        &mut self,
-        dir: PathBuf,
-        mut tracks: Vec<Arc<Track>>,
-        startup: bool,
-    ) -> Result<(), String> {
+    fn apply_scan(&mut self, mut tracks: Vec<Arc<Track>>, startup: bool) -> Result<(), String> {
         scan::sort(&mut tracks, self.cfg.sort_key, self.cfg.sort_ascending);
-        self.cfg.song_dir = dir;
         self.tracks = tracks.into();
         self.collections.deduplicate_local(&self.tracks);
         if self.collections.get(self.cfg.selected_collection).is_some_and(|c| !c.tracks.is_empty())
@@ -535,19 +530,8 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             MediaDone::Scan(request, tracks) if request.id == self.scan_id => {
                 let waiting = self.waiting_for_startup_track();
                 let initial_playback = self.initial_playback.take().filter(|_| waiting);
-                let jobs::Scan {
-                    dir,
-                    startup,
-                    ..
-                } = request;
-                let result = match tracks {
-                    Ok(tracks) => self.apply_scan(dir, tracks, startup),
-                    Err(err) if startup && err.kind() == std::io::ErrorKind::NotFound => {
-                        self.apply_scan(dir, Vec::new(), true)
-                    }
-                    Err(err) => Err(format!("{}: {err}", dir.display())),
-                };
-                if let Err(err) = result {
+                let startup = request.startup;
+                if let Err(err) = self.apply_scan(tracks, startup) {
                     if startup {
                         self.rebuild_order();
                     }
@@ -1010,8 +994,22 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     self.rebuild_order();
                 }
             }
-            Cmd::Refresh(dir) => {
-                self.request_scan(dir, false);
+            Cmd::AddFolders(dirs) => {
+                for dir in dirs {
+                    if !self.cfg.song_dirs.contains(&dir) {
+                        self.cfg.song_dirs.push(dir);
+                    }
+                }
+                self.request_scan(false);
+                return Ok(());
+            }
+            Cmd::RemoveFolder(dir) => {
+                self.cfg.song_dirs.retain(|path| path != &dir);
+                self.request_scan(false);
+                return Ok(());
+            }
+            Cmd::Refresh => {
+                self.request_scan(false);
                 return Ok(());
             }
             Cmd::MediaDone(done) => {
@@ -1216,7 +1214,8 @@ mod tests {
         }
 
         fn refresh(&mut self, directory: PathBuf) {
-            self.core.handle(Cmd::Refresh(directory)).unwrap();
+            self.core.cfg.song_dirs = vec![directory];
+            self.core.handle(Cmd::Refresh).unwrap();
             while !self.finish_media() {}
         }
 
@@ -1257,6 +1256,34 @@ mod tests {
     }
 
     #[test]
+    fn folder_changes_merge_scans_and_leave_files_intact() {
+        let mut h = TestHarness::new(2);
+        let first = h.temp_dir.clone().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let extra = second.path().join("extra.flac");
+        std::fs::copy(first.join("00_fixture.flac"), &extra).unwrap();
+        h.core.cfg.song_dirs = vec![first.clone()];
+        h.core
+            .handle(Cmd::AddFolders(vec![
+                first.clone(),
+                first.join("missing"),
+                second.path().into(),
+            ]))
+            .unwrap();
+        while !h.finish_media() {}
+        assert_eq!(h.core.tracks.len(), 3);
+        h.core.handle(Cmd::RemoveFolder(first)).unwrap();
+        h.core.handle(Cmd::Refresh).unwrap();
+        while !h.finish_media() {}
+        assert_eq!(h.core.tracks.len(), 1);
+        assert_eq!(h.core.tracks[0].local_path(), Some(extra.as_path()));
+        h.core.handle(Cmd::RemoveFolder(second.path().into())).unwrap();
+        while !h.finish_media() {}
+        assert!(h.core.tracks.is_empty());
+        assert!(extra.exists());
+    }
+
+    #[test]
     fn startup_scan_preserves_play_intent_and_ignores_superseded_results() {
         let mut h = TestHarness::new(2);
         let dir = h.temp_dir.clone().unwrap();
@@ -1264,9 +1291,10 @@ mod tests {
         h.core.rebuild_order();
         h.core.initial_playback = Some(Status::Paused);
 
-        h.core.request_scan(dir.join("old"), true);
+        h.core.cfg.song_dirs.clear();
+        h.core.request_scan(true);
         let stale_id = h.core.scan_id;
-        h.core.handle(Cmd::Refresh(dir.clone())).unwrap();
+        h.core.handle(Cmd::AddFolders(vec![dir.clone(), dir.clone()])).unwrap();
         h.core.handle(Cmd::TogglePlayPause).unwrap();
         h.core.handle(Cmd::Pause).unwrap();
         h.core.handle(Cmd::Play).unwrap();
@@ -1276,16 +1304,16 @@ mod tests {
         h.core.complete_media(MediaDone::Scan(
             jobs::Scan {
                 id: stale_id,
-                dir: dir.join("old"),
+                dirs: vec![],
                 startup: true,
             },
-            Ok(Vec::new()),
+            Vec::new(),
         ));
         assert!(h.core.state.track.is_none());
         assert_eq!(h.core.initial_playback, Some(Status::Playing));
 
         while !h.finish_media() {}
-        assert_eq!(h.core.cfg.song_dir, dir);
+        assert_eq!(h.core.cfg.song_dirs, [dir]);
         assert_eq!(h.core.state.status, Status::Playing);
         assert_eq!(h.core.state.track.as_ref().unwrap().id, h.core.tracks[0].id);
     }
@@ -1608,7 +1636,7 @@ mod tests {
         let (controls, inbox) = command::Controls::channel();
         let shared = SharedState::default();
         let cfg = Config {
-            song_dir: dir.path().to_path_buf(),
+            song_dirs: vec![dir.path().to_path_buf()],
             loop_mode: LoopMode::None,
             ..Default::default()
         };

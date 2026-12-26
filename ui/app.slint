@@ -17,7 +17,7 @@ import {
     MessagePopup,
 } from "song_list.slint";
 import { SettingsPanel } from "settings_panel.slint";
-import { SearchPanel } from "search_panel.slint";
+import { LocalMusicPanel, SearchPanel } from "search_panel.slint";
 import {
     OnlineIssue,
     LoopMode,
@@ -105,7 +105,9 @@ export component MainWindow inherits Window {
     callback sort_song_list(SortKey, bool);
     callback set_lang(string);
     callback set_follow_system_theme();
-    callback select_song_dir();
+    callback add-folders();
+    callback remove-folder(string);
+    callback rescan-folders();
     callback search_songs(string);
     pure callback open_url_in_browser(string);
     callback prev-lyric-time() -> float;
@@ -252,13 +254,19 @@ export component MainWindow inherits Window {
                                 play-song(info) => { root.play(info); }
                             }
 
+                            if root.current_page == 2: LocalMusicPanel {
+                                add-folders => { root.add-folders(); }
+                                remove-folder(path) => { root.remove-folder(path); }
+                                rescan => { root.rescan-folders(); }
+                                play-song(info) => { root.play(info); }
+                            }
+
                             if root.current_page == 3: SettingsPanel {
                                 version: root.version;
                                 open-upstream => { root.open_url_in_browser("https://github.com/Jordan-Haidee/zeedle"); }
                                 set_lang(l) => { root.set_lang(l); }
                                 set_follow_system_theme => { root.set_follow_system_theme(); }
                                 set_light_theme(yes) => { root.set_light_theme(yes); }
-                                select_song_dir => { root.select_song_dir(); }
                             }
 
                             // Match the sidebar at the corner without clipping the page into a texture.

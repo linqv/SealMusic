@@ -1,6 +1,6 @@
 # SealMusic
 
-基于 Rust、Rodio 和 Slint 的本地音乐播放器。在设置中选择音乐目录即可扫描其中的 MP3、FLAC、WAV、OGG 和 M4A 文件。M4A 支持无 DRM 的 AAC-LC 和 ALAC 编码。双击收藏列表或搜索页中的歌曲开始播放。播放器只读歌曲标签和封面，歌词页优先显示内嵌的带时间戳歌词，也支持同名 UTF-8 `.lrc` 文件。
+基于 Rust、Rodio 和 Slint 的本地音乐播放器。在侧边栏的「本地音乐」中可一次添加多个文件夹，合并扫描其中的 MP3、FLAC、WAV、OGG 和 M4A 文件。移除文件夹不会删除本地文件。M4A 支持无 DRM 的 AAC-LC 和 ALAC 编码。双击收藏列表或搜索页中的歌曲开始播放。播放器只读歌曲标签和封面，歌词页优先显示内嵌的带时间戳歌词，也支持同名 UTF-8 `.lrc` 文件。
 
 SealMusic 是 [Zeedle](https://github.com/Jordan-Haidee/zeedle) 的 fork，采用 GPL-3.0 许可证。
 
