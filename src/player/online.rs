@@ -7,6 +7,10 @@ use std::{
 
 use tokio::{runtime::Runtime, task::JoinHandle};
 
+mod catalog;
+use catalog::Catalog;
+pub use catalog::CatalogView;
+
 use super::{
     Event, LoadOptions, PlayerCore, Status,
     collections::QueueSource,
@@ -22,7 +26,7 @@ pub(super) const MAX_SESSION_TRACKS: usize = 128;
 const RUNTIME_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum Completion {
-    Search(u64, Result<online::SearchPage, ()>),
+    Search(u64, Result<online::SearchPage, online::SearchError>),
     Details(u64, TrackId, Option<TrackDetails>),
     Alert(u64, lx_probe::UpdateAlert),
     Imported(u64, online::Result<Script>),
@@ -62,22 +66,9 @@ fn loading_label(track: &Track) -> String {
     }
 }
 
-#[derive(Default, Clone)]
-pub struct CatalogView {
-    pub source: String,
-    pub query: String,
-    pub page: u32,
-    pub busy: bool,
-    pub failed: bool,
-    pub has_next: bool,
-    pub partial_failure: bool,
-    pub rows: Arc<[Arc<Track>]>,
-}
-
 #[derive(Default)]
 pub(super) struct Online {
-    search: Option<Job>,
-    catalog: CatalogView,
+    catalog: Catalog,
     tx: WeakControls,
     seq: u64,
     import: Option<Job>,
@@ -132,7 +123,7 @@ impl Online {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.search.is_none()
+        !self.catalog.view.busy
             && self.import.is_none()
             && self.import_drain.is_none()
             && self.details.is_none()
@@ -187,11 +178,11 @@ impl Online {
     }
 
     pub(super) fn find_track(&self, id: &TrackId) -> Option<Arc<Track>> {
-        self.catalog.rows.iter().chain(&self.tracks).find(|track| &track.id == id).cloned()
+        self.catalog.view.rows.iter().chain(&self.tracks).find(|track| &track.id == id).cloned()
     }
 
     pub(super) fn find_catalog_track(&self, id: &TrackId) -> Option<Arc<Track>> {
-        self.catalog.rows.iter().find(|track| &track.id == id).cloned()
+        self.catalog.view.rows.iter().find(|track| &track.id == id).cloned()
     }
 
     #[cfg(test)]
@@ -207,12 +198,8 @@ impl Online {
         self.import.as_ref().map(|j| j.id)
     }
     #[cfg(test)]
-    pub(super) fn search_id(&self) -> Option<u64> {
-        self.search.as_ref().map(|j| j.id)
-    }
-    #[cfg(test)]
     pub(super) fn set_catalog_rows(&mut self, tracks: Vec<Arc<Track>>) {
-        self.catalog.rows = tracks.into();
+        self.catalog.view.rows = tracks.into();
     }
     pub fn nav_context(&self, next: bool) -> (Option<&Arc<Track>>, usize) {
         let Some(p) = &self.pending else {
@@ -430,35 +417,6 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         self.online.schedule_idle_reclaim();
     }
 
-    pub(super) fn search_catalog(&mut self, source: String, query: String, page: u32) {
-        if page == 0 || !online::is_search_source(&source) || query.trim().is_empty() {
-            self.cancel_catalog(false);
-            return;
-        }
-        self.online.search.take();
-        self.online.catalog = CatalogView {
-            source: source.clone(),
-            query: query.clone(),
-            page,
-            busy: true,
-            ..Default::default()
-        };
-        (self.publish)(Event::Catalog(self.online.catalog.clone()));
-        self.online.search = Some(self.online.spawn(|id, tx| async move {
-            let result = online::search(&source, query.trim(), page).await;
-            tx.send(PlayerCommand::OnlineDone(Completion::Search(id, result)));
-        }));
-    }
-
-    pub(super) fn cancel_catalog(&mut self, only_if_searching: bool) {
-        let had_search = self.online.search.take().is_some();
-        if (!only_if_searching || had_search) && self.online.catalog.page != 0 {
-            self.online.catalog = CatalogView::default();
-            (self.publish)(Event::Catalog(self.online.catalog.clone()));
-        }
-        self.online.schedule_idle_reclaim();
-    }
-
     fn spawn_prepare(
         &mut self,
         script: Script,
@@ -601,22 +559,8 @@ impl<F: FnMut(Event)> PlayerCore<F> {
             {
                 self.sync_stream();
             }
-            Completion::Search(id, result)
-                if self.online.search.as_ref().is_some_and(|j| j.id == id) =>
-            {
-                self.online.search.take();
-                let view = &mut self.online.catalog;
-                view.busy = false;
-                match result {
-                    Ok(page) => {
-                        view.has_next = page.has_next;
-                        view.partial_failure = page.partial_failure;
-                        view.rows = page.tracks.into();
-                    }
-                    Err(()) => view.failed = true,
-                }
-                (self.publish)(Event::Catalog(self.online.catalog.clone()));
-                self.online.schedule_idle_reclaim();
+            Completion::Search(id, result) => {
+                self.complete_search(id, result);
                 return;
             }
             Completion::Alert(id, alert)

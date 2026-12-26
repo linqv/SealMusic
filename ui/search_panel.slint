@@ -1,4 +1,4 @@
-import { OnlineGlobal } from "online.slint";
+import { OnlineGlobal, SearchIssue, SearchFailure } from "online.slint";
 import { CollectionsGlobal, TrackActions } from "collections.slint";
 import { DisplayGlobal } from "state.slint";
 import { Theme } from "theme.slint";
@@ -123,6 +123,19 @@ export component SearchPanel inherits Rectangle {
 
     background: Theme.surface;
 
+    pure function failure-text(f: SearchFailure) -> string {
+        if f.issue == SearchIssue.Timeout { return @tr("Request timed out"); }
+        if f.issue == SearchIssue.Network { return @tr("Network error"); }
+        if f.issue == SearchIssue.Http { return "HTTP " + f.code; }
+        if f.issue == SearchIssue.Platform { return @tr("Platform error ({})", f.code); }
+        if f.issue == SearchIssue.BodyTooLarge { return @tr("Response too large"); }
+        if f.issue == SearchIssue.RateLimited {
+            if f.seconds > 0 { return @tr("Rate limited. Retry in {} s", f.seconds); }
+            return @tr("Rate limited");
+        }
+        return @tr("Invalid response");
+    }
+
     function search-online() {
         if root.can-search-online {
             OnlineGlobal.search-catalog(OnlineGlobal.search-source, DisplayGlobal.search_query, 1);
@@ -194,20 +207,31 @@ export component SearchPanel inherits Rectangle {
                 vertical-stretch: 1;
                 spacing: 6px;
                 padding: 8px;
-                if OnlineGlobal.catalog-busy || OnlineGlobal.catalog-failed || OnlineGlobal.catalog-rows.length == 0: Text {
-                    text: OnlineGlobal.catalog-busy ? @tr("Searching…")
-                        : OnlineGlobal.catalog-failed ? @tr("Search failed.") : @tr("No results found");
-                    color: Theme.text-secondary;
-                }
-                if OnlineGlobal.catalog-partial-failure: Text {
-                    text: @tr("Some platforms could not be searched.");
+                if OnlineGlobal.catalog-busy || (OnlineGlobal.catalog-rows.length == 0 && OnlineGlobal.catalog-failures.length == 0): Text {
+                    text: OnlineGlobal.catalog-retry-seconds > 0
+                        ? @tr("QQ Music rate limit. Retrying in {} s…", OnlineGlobal.catalog-retry-seconds)
+                        : OnlineGlobal.catalog-busy ? @tr("Searching…") : @tr("No results found");
                     color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
-                if OnlineGlobal.catalog-failed || OnlineGlobal.catalog-partial-failure: Button {
-                    text: @tr("Retry");
-                    clicked => {
-                        OnlineGlobal.search-catalog(OnlineGlobal.catalog-source, DisplayGlobal.search_query, OnlineGlobal.catalog-page);
+                if OnlineGlobal.catalog-failures.length > 0: HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        for failure in OnlineGlobal.catalog-failures: Text {
+                            text: OnlineGlobal.source-name(failure.source) + ": " + root.failure-text(failure);
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Retry");
+                            enabled: !OnlineGlobal.catalog-busy && OnlineGlobal.catalog-can-retry;
+                            clicked => { OnlineGlobal.retry-catalog(); }
+                        }
                     }
                 }
                 if !OnlineGlobal.enabled && OnlineGlobal.catalog-rows.length > 0: Text {

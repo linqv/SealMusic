@@ -331,9 +331,39 @@ msgctxt "SearchPanel"
 msgid "Searching…"
 msgstr ""
 
+#: ui/search_panel.slint:210
+msgctxt "SearchPanel"
+msgid "Request timed out"
+msgstr ""
+
+#: ui/search_panel.slint:211
+msgctxt "SearchPanel"
+msgid "Network error"
+msgstr ""
+
+#: ui/search_panel.slint:213
+msgctxt "SearchPanel"
+msgid "Platform error ({})"
+msgstr ""
+
+#: ui/search_panel.slint:214
+msgctxt "SearchPanel"
+msgid "Response too large"
+msgstr ""
+
 #: ui/search_panel.slint:216
 msgctxt "SearchPanel"
-msgid "Search failed."
+msgid "Rate limited. Retry in {} s"
+msgstr ""
+
+#: ui/search_panel.slint:217
+msgctxt "SearchPanel"
+msgid "Rate limited"
+msgstr ""
+
+#: ui/search_panel.slint:219
+msgctxt "SearchPanel"
+msgid "Invalid response"
 msgstr ""
 
 #: ui/search_panel.slint:225
@@ -386,9 +416,9 @@ msgctxt "SearchPanel"
 msgid "Search online"
 msgstr ""
 
-#: ui/search_panel.slint:220
+#: ui/search_panel.slint:295
 msgctxt "SearchPanel"
-msgid "Some platforms could not be searched."
+msgid "QQ Music rate limit. Retrying in {} s…"
 msgstr ""
 
 #: ui/collections.slint:28

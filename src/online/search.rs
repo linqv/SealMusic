@@ -3,12 +3,11 @@
 use std::{
     collections::HashSet,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use lx_probe::crypto::{AesMode, aes_encrypt, md5_hex, sha1};
-use reqwest::Response;
 use serde_json::{Value, json};
 
 use super::{API_BODY_LIMIT, OnlineTrack, read_bounded};
@@ -20,10 +19,10 @@ const KW_SEARCH_URL: &str = concat!(
     "&uid=794762570&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012",
     "&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
 );
-const KG_SEARCH_URL: &str = "http://songsearch.kugou.com/song_search_v2";
+const KG_SEARCH_URL: &str = "https://songsearch.kugou.com/song_search_v2";
 const TX_SEARCH_URL: &str = "https://u.y.qq.com/cgi-bin/musics.fcg";
 const TX_SEARCH_MODULE: &str = "music.search.SearchCgiService";
-const WY_EAPI_URL: &str = "http://interface.music.163.com/eapi/batch";
+const WY_EAPI_URL: &str = "https://interface.music.163.com/eapi/batch";
 // `/api/search/song/list/page` now answers anonymous clients with `code: 400`.
 const WY_SEARCH_PATH: &str = "/api/cloudsearch/pc";
 const MG_SEARCH_URL: &str = "https://jadeite.migu.cn/music_search/v3/search/searchAll";
@@ -32,83 +31,85 @@ pub(super) const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit
 pub struct SearchPage {
     pub tracks: Vec<Arc<Track>>,
     pub has_next: bool,
-    pub partial_failure: bool,
 }
 
 pub const DEFAULT_SEARCH_SOURCE: &str = "kw";
+pub const SEARCH_PLATFORMS: [&str; 5] = ["kw", "kg", "tx", "wy", "mg"];
 
 pub fn is_search_source(source: &str) -> bool {
-    matches!(source, "kw" | "kg" | "tx" | "wy" | "mg" | "all")
+    source == "all" || SEARCH_PLATFORMS.contains(&source)
 }
 
-/// `page` is 1-based; the caller rejects page 0.
-pub async fn search(source: &str, query: &str, page: u32) -> Result<SearchPage, ()> {
-    if source == "all" {
-        // Waiting out QQ Music throttling would hold back every other platform's results,
-        // so the aggregate reports it as a partial failure instead.
-        let (kw, kg, tx, wy, mg) = tokio::join!(
-            search_platform("kw", query, page, false),
-            search_platform("kg", query, page, false),
-            search_platform("tx", query, page, false),
-            search_platform("wy", query, page, false),
-            search_platform("mg", query, page, false),
-        );
-        return merge_platform_pages([kw, kg, tx, wy, mg]);
-    }
-    search_platform(source, query, page, true).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchError {
+    Timeout,
+    Network,
+    Http(u16),
+    RateLimited(Option<Instant>),
+    Platform(i64),
+    InvalidResponse,
+    BodyTooLarge,
 }
 
-fn merge_platform_pages(pages: [Result<SearchPage, ()>; 5]) -> Result<SearchPage, ()> {
-    let partial_failure = pages.iter().any(Result::is_err);
-    let mut has_next = false;
-    let mut platform_tracks: Vec<_> = pages
-        .into_iter()
-        .flatten()
-        .map(|page| {
-            has_next |= page.has_next;
-            page.tracks.into_iter()
-        })
-        .collect();
-    if platform_tracks.is_empty() {
-        return Err(());
-    }
-
-    // Interleave platform ranks so every successful platform appears near the top.
-    let mut tracks = Vec::new();
-    loop {
-        let count = tracks.len();
-        tracks.extend(platform_tracks.iter_mut().filter_map(Iterator::next));
-        if tracks.len() == count {
-            break;
+impl From<reqwest::Error> for SearchError {
+    fn from(err: reqwest::Error) -> Self {
+        if err.is_timeout() {
+            Self::Timeout
+        } else if let Some(status) = err.status() {
+            Self::Http(status.as_u16())
+        } else {
+            log::debug!("Catalog transport error: {:?}", err.without_url());
+            Self::Network
         }
     }
-    Ok(SearchPage {
-        tracks,
-        has_next,
-        partial_failure,
+}
+
+impl SearchError {
+    fn transient(self) -> bool {
+        matches!(self, Self::Timeout | Self::Network | Self::Http(502..=504))
+    }
+}
+
+/// One platform, one 1-based page. The player owns QQ cooldowns and cancellation.
+pub async fn search(source: &str, query: &str, page: u32) -> Result<SearchPage, SearchError> {
+    search_with(source, page, || source_request(source, query, page)).await
+}
+
+async fn search_with(
+    source: &str,
+    page: u32,
+    mut request: impl FnMut() -> Result<reqwest::RequestBuilder, SearchError>,
+) -> Result<SearchPage, SearchError> {
+    let start = Instant::now();
+    // Rebuild rather than replay a signed request with a stale timestamp or search id.
+    let mut fetch = async || fetch_json(request()?).await;
+    let mut body = fetch().await;
+    if let Err(err) = body
+        && err.transient()
+    {
+        log::info!("Catalog search ({source}, page {page}): {err:?}; retrying once");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        body = fetch().await;
+    }
+    body.and_then(|body| parse_source_page(source, body, page)).inspect_err(|err| {
+        if let SearchError::RateLimited(Some(at)) = err {
+            let seconds = at.saturating_duration_since(Instant::now()).as_secs_f64().ceil();
+            log::info!("Catalog search throttled ({source}, page {page}): retry in {seconds} s");
+        } else {
+            log::warn!(
+                "Catalog search failed ({source}, page {page}, {:?}): {err:?}",
+                start.elapsed()
+            );
+        }
     })
 }
 
-async fn search_platform(
+fn source_request(
     source: &str,
     query: &str,
     page: u32,
-    wait_for_tx_throttle: bool,
-) -> Result<SearchPage, ()> {
-    let mut body = fetch_source_page(source, query, page).await?;
-    if wait_for_tx_throttle
-        && source == "tx"
-        && let Some(delay) = tx_throttle_delay(&body)
-    {
-        log::info!("QQ Music throttled the search; retrying in {} s", delay.as_secs());
-        tokio::time::sleep(delay).await;
-        body = fetch_source_page(source, query, page).await?;
-    }
-    parse_source_page(source, body, page)
-}
-
-async fn fetch_source_page(source: &str, query: &str, page: u32) -> Result<Value, ()> {
-    let client = super::api_client().ok_or(())?;
+) -> Result<reqwest::RequestBuilder, SearchError> {
+    let client = super::api_client().ok_or(SearchError::Network)?;
     let request = match source {
         "kw" => {
             let index = (page - 1).to_string();
@@ -187,39 +188,55 @@ async fn fetch_source_page(source: &str, query: &str, page: u32) -> Result<Value
                     "Mozilla/5.0 (Linux; U; Android 11.0.0; zh-cn; MI 11 Build/OPR1.170623.032) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30",
                 )
         }
-        _ => return Err(()),
+        _ => return Err(SearchError::InvalidResponse),
     };
-    let response = request
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .and_then(Response::error_for_status)
-        .map_err(|err| {
-            log::warn!("Catalog search request failed ({source}): {}", err.without_url());
-        })?;
-    let bytes = read_bounded(response, API_BODY_LIMIT).await.ok_or(())?;
-    serde_json::from_slice(&bytes).map_err(|_| ())
+    Ok(request)
+}
+
+async fn fetch_json(request: reqwest::RequestBuilder) -> Result<Value, SearchError> {
+    // Both attempts including backoff fit within the old 15 s request budget.
+    let response = request.timeout(Duration::from_secs(7)).send().await?;
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_at = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
+        return Err(SearchError::RateLimited(retry_at));
+    }
+    let bytes = read_bounded(response.error_for_status()?, API_BODY_LIMIT)
+        .await?
+        .ok_or(SearchError::BodyTooLarge)?;
+    serde_json::from_slice(&bytes).map_err(|_| SearchError::InvalidResponse)
 }
 
 /// QQ Music answers anonymous desktop searches with `code: 2001` for the rest of a server
 /// minute once it starts throttling them (seen from around second 28), and accepts them
 /// again when the next minute begins. Returns the wait until then, from the reply's `ts` (ms).
 fn tx_throttle_delay(body: &Value) -> Option<Duration> {
-    if number(&body[TX_SEARCH_MODULE]["code"]) != Some(2001) {
-        return None;
-    }
     let ts = number(&body["ts"])?;
     Some(Duration::from_millis(60_000 - ts % 60_000 + 500))
 }
 
-fn parse_source_page(source: &str, body: Value, page: u32) -> Result<SearchPage, ()> {
+fn check_code(value: &Value, expected: i64) -> Result<(), SearchError> {
+    let code = value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .ok_or(SearchError::InvalidResponse)?;
+    if code != expected {
+        return Err(SearchError::Platform(code));
+    }
+    Ok(())
+}
+
+fn parse_source_page(source: &str, body: Value, page: u32) -> Result<SearchPage, SearchError> {
     match source {
         "kw" => parse_kw(body, page),
         "kg" => parse_kg(body, page),
         "tx" => parse_tx(body, page),
         "wy" => parse_wy(body, page),
         "mg" => parse_mg(body, page),
-        _ => Err(()),
+        _ => Err(SearchError::InvalidResponse),
     }
 }
 
@@ -269,9 +286,9 @@ fn collect_tracks<'a, I: IntoIterator<Item = Arc<Track>>>(
     total: u64,
     page: u32,
     map_row: impl FnMut(&'a Value) -> I,
-) -> Result<SearchPage, ()> {
+) -> Result<SearchPage, SearchError> {
     if total > 0 && rows.is_none() {
-        return Err(());
+        return Err(SearchError::InvalidResponse);
     }
     let mut seen = HashSet::new();
     let tracks: Vec<_> = rows
@@ -282,19 +299,18 @@ fn collect_tracks<'a, I: IntoIterator<Item = Arc<Track>>>(
         .filter(|track| seen.insert(track.id.clone()))
         .collect();
     if tracks.is_empty() && rows.is_some_and(|r| !r.is_empty()) {
-        return Err(());
+        return Err(SearchError::InvalidResponse);
     }
     Ok(SearchPage {
         tracks,
         has_next: u64::from(page) * u64::from(PAGE_SIZE) < total,
-        partial_failure: false,
     })
 }
 
-fn parse_kw(body: Value, page: u32) -> Result<SearchPage, ()> {
-    let total = number(&body["TOTAL"]).ok_or(())?;
+fn parse_kw(body: Value, page: u32) -> Result<SearchPage, SearchError> {
+    let total = number(&body["TOTAL"]).ok_or(SearchError::InvalidResponse)?;
     if total > 0 && number(&body["SHOW"]) == Some(0) {
-        return Err(());
+        return Err(SearchError::InvalidResponse);
     }
     collect_tracks(body["abslist"].as_array(), total, page, kw_track)
 }
@@ -349,12 +365,10 @@ fn kw_row_img(row: &Value) -> Value {
     Value::Null
 }
 
-fn parse_kg(body: Value, page: u32) -> Result<SearchPage, ()> {
-    if number(&body["error_code"]) != Some(0) {
-        return Err(());
-    }
+fn parse_kg(body: Value, page: u32) -> Result<SearchPage, SearchError> {
+    check_code(&body["error_code"], 0)?;
     let data = &body["data"];
-    let total = number(&data["total"]).ok_or(())?;
+    let total = number(&data["total"]).ok_or(SearchError::InvalidResponse)?;
     collect_tracks(data["lists"].as_array(), total, page, |row| {
         kg_track(row)
             .into_iter()
@@ -484,16 +498,18 @@ fn zzc_sign(text: &str) -> String {
     format!("zzc{part1}{b64}{part2}").to_ascii_lowercase()
 }
 
-fn parse_tx(body: Value, page: u32) -> Result<SearchPage, ()> {
-    if number(&body["code"]) != Some(0) {
-        return Err(());
+fn parse_tx(body: Value, page: u32) -> Result<SearchPage, SearchError> {
+    check_code(&body["code"], 0)?;
+    let req = body
+        .get(TX_SEARCH_MODULE)
+        .or_else(|| body.get("req"))
+        .ok_or(SearchError::InvalidResponse)?;
+    if number(&req["code"]) == Some(2001) {
+        return Err(SearchError::RateLimited(tx_throttle_delay(&body).map(|d| Instant::now() + d)));
     }
-    let req = body.get(TX_SEARCH_MODULE).or_else(|| body.get("req")).ok_or(())?;
-    if number(&req["code"]) != Some(0) {
-        return Err(());
-    }
+    check_code(&req["code"], 0)?;
     let data = &req["data"];
-    let total = number(&data["meta"]["sum"]).ok_or(())?;
+    let total = number(&data["meta"]["sum"]).ok_or(SearchError::InvalidResponse)?;
     collect_tracks(data["body"]["song"]["list"].as_array(), total, page, tx_track)
 }
 
@@ -570,12 +586,10 @@ pub(super) fn wy_eapi(url: &str, object: &Value) -> String {
     encrypted.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-fn parse_wy(body: Value, page: u32) -> Result<SearchPage, ()> {
-    if number(&body["code"]) != Some(200) {
-        return Err(());
-    }
+fn parse_wy(body: Value, page: u32) -> Result<SearchPage, SearchError> {
+    check_code(&body["code"], 200)?;
     let result = &body["result"];
-    let total = number(&result["songCount"]).unwrap_or_default();
+    let total = number(&result["songCount"]).ok_or(SearchError::InvalidResponse)?;
     collect_tracks(result["songs"].as_array(), total, page, wy_track)
 }
 
@@ -624,13 +638,18 @@ fn mg_sign(time: &str, query: &str) -> String {
     md5_hex(raw.as_bytes())
 }
 
-fn parse_mg(body: Value, page: u32) -> Result<SearchPage, ()> {
-    if body["code"].as_str() != Some("000000") {
-        return Err(());
+fn parse_mg(body: Value, page: u32) -> Result<SearchPage, SearchError> {
+    check_code(&body["code"], 0)?;
+    if body["code"] != "000000" {
+        return Err(SearchError::InvalidResponse);
     }
-    // A missing `songResultData` yields total 0 and no rows: an empty page.
+    // Migu omits the entire section for a valid empty result, but not just its count.
     let data = &body["songResultData"];
-    let total = number(&data["totalCount"]).unwrap_or_default();
+    let total = if data.is_null() {
+        0
+    } else {
+        number(&data["totalCount"]).ok_or(SearchError::InvalidResponse)?
+    };
     collect_tracks(data["resultList"].as_array(), total, page, |group| {
         group
             .as_array()
@@ -755,42 +774,62 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_interleaves_results_and_keeps_successful_pages_on_failure() {
-        let fixtures = fixtures();
-        let track = |index: usize| {
-            OnlineTrack::from_info(fixtures[index]["info"]["musicInfo"].clone())
-                .unwrap()
-                .track()
-                .unwrap()
+    fn retries_incomplete_body_once_but_not_rate_limits_or_invalid_json() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
         };
-        let first = track(0);
-        let second = kw_track(&json!({"MUSICRID": "MUSIC_7000", "SONGNAME": "Second"})).unwrap();
-        let another = track(2);
-        let pages = [
-            Ok(SearchPage {
-                tracks: vec![first.clone(), second.clone()],
-                has_next: false,
-                partial_failure: false,
-            }),
-            Err(()),
-            Ok(SearchPage {
-                tracks: vec![another.clone()],
-                has_next: true,
-                partial_failure: false,
-            }),
-            Ok(SearchPage {
-                tracks: vec![],
-                has_next: false,
-                partial_failure: false,
-            }),
-            Err(()),
-        ];
-        let merged = merge_platform_pages(pages).unwrap();
-        let ids: Vec<_> = merged.tracks.iter().map(|track| &track.id).collect();
-        assert_eq!(ids, [&first.id, &another.id, &second.id]);
-        assert!(merged.has_next);
-        assert!(merged.partial_failure);
-        assert!(merge_platform_pages([Err(()), Err(()), Err(()), Err(()), Err(())]).is_err());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for response in [
+                "200 OK\r\nContent-Length: 100\r\n\r\n{",
+                "200 OK\r\n\r\n{\"code\":200,\"result\":{\"songCount\":0}}",
+                "429 Too Many Requests\r\nRetry-After: 15\r\n\r\n",
+                "200 OK\r\n\r\nnot-json",
+                "200 OK\r\nContent-Length: 2097153\r\n\r\n",
+                "503 Unavailable\r\n\r\n",
+                "502 Bad Gateway\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.0 {response}").unwrap();
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let run = || search_with("wy", 1, || Ok(client.get(&url)));
+            assert!(run().await.unwrap().tracks.is_empty());
+            assert!(matches!(run().await, Err(SearchError::RateLimited(Some(_)))));
+            assert!(matches!(run().await, Err(SearchError::InvalidResponse)));
+            assert!(matches!(run().await, Err(SearchError::BodyTooLarge)));
+            assert!(matches!(run().await, Err(SearchError::Http(502))));
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn distinguishes_throttling_service_errors_and_malformed_pages() {
+        for key in [TX_SEARCH_MODULE, "req"] {
+            let body = json!({"code":0, "ts": 53_000, key:{"code":2001}});
+            assert_eq!(tx_throttle_delay(&body), Some(Duration::from_millis(7500)));
+            assert!(matches!(parse_tx(body, 1), Err(SearchError::RateLimited(Some(_)))));
+        }
+        assert!(matches!(parse_wy(json!({"code":"-1"}), 1), Err(SearchError::Platform(-1))));
+        assert!(matches!(parse_wy(json!({"code":200}), 1), Err(SearchError::InvalidResponse)));
+        assert!(matches!(
+            parse_mg(json!({"code":"000000", "songResultData":{}}), 1),
+            Err(SearchError::InvalidResponse)
+        ));
+        assert!(
+            parse_wy(json!({"code":200, "result":{"songCount":0}}), 1).unwrap().tracks.is_empty()
+        );
+        assert!(parse_mg(json!({"code":"000000"}), 1).unwrap().tracks.is_empty());
     }
 
     #[test]

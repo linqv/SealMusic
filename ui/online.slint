@@ -6,17 +6,28 @@ export struct SelectOption {
     details: string,
 }
 
+export enum SearchIssue { Timeout, Network, Http, RateLimited, Platform, InvalidResponse, BodyTooLarge }
+
+export struct SearchFailure {
+    source: string,
+    issue: SearchIssue,
+    code: string,
+    seconds: int,
+}
+
 export global OnlineGlobal {
     in-out property <string> search-source;
     in property <string> catalog-source;
     in property <string> catalog-query;
     in property <int> catalog-page;
     in property <bool> catalog-busy;
-    in property <bool> catalog-failed;
     in property <bool> catalog-next;
-    in property <bool> catalog-partial-failure;
+    in property <int> catalog-retry-seconds;
+    in property <[SearchFailure]> catalog-failures;
+    in property <bool> catalog-can-retry;
     in property <[SongInfo]> catalog-rows;
     callback search-catalog(string, string, int);
+    callback retry-catalog();
     callback cancel-catalog();
     callback play-catalog(string);
     in property <string> active-script;

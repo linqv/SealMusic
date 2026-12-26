@@ -332,10 +332,40 @@ msgctxt "SearchPanel"
 msgid "Searching…"
 msgstr "正在搜索…"
 
+#: ui/search_panel.slint:210
+msgctxt "SearchPanel"
+msgid "Request timed out"
+msgstr "请求超时"
+
+#: ui/search_panel.slint:211
+msgctxt "SearchPanel"
+msgid "Network error"
+msgstr "网络错误"
+
+#: ui/search_panel.slint:213
+msgctxt "SearchPanel"
+msgid "Platform error ({})"
+msgstr "平台错误（{}）"
+
+#: ui/search_panel.slint:214
+msgctxt "SearchPanel"
+msgid "Response too large"
+msgstr "响应数据过大"
+
 #: ui/search_panel.slint:216
 msgctxt "SearchPanel"
-msgid "Search failed."
-msgstr "搜索失败。"
+msgid "Rate limited. Retry in {} s"
+msgstr "请求受限，{} 秒后可重试"
+
+#: ui/search_panel.slint:217
+msgctxt "SearchPanel"
+msgid "Rate limited"
+msgstr "请求受限"
+
+#: ui/search_panel.slint:219
+msgctxt "SearchPanel"
+msgid "Invalid response"
+msgstr "响应格式异常"
 
 #: ui/search_panel.slint:225
 msgctxt "SearchPanel"
@@ -387,10 +417,10 @@ msgctxt "SearchPanel"
 msgid "Search online"
 msgstr "在线搜索"
 
-#: ui/search_panel.slint:220
+#: ui/search_panel.slint:295
 msgctxt "SearchPanel"
-msgid "Some platforms could not be searched."
-msgstr "部分平台搜索失败。"
+msgid "QQ Music rate limit. Retrying in {} s…"
+msgstr "QQ 音乐请求受限，{} 秒后自动重试…"
 
 #: ui/collections.slint:28
 msgctxt "CollectionsGlobal"

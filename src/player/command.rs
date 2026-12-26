@@ -42,6 +42,7 @@ pub enum PlayerCommand {
         error: rodio::CpalError,
     },
     SearchCatalog(String, String, u32),
+    RetryCatalog,
     CancelCatalog,
     AbortCatalogSearch,
     PlayCatalog(TrackId),

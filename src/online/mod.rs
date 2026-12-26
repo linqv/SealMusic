@@ -15,7 +15,9 @@ use std::{
 pub use details::{fetch_details, inline_details};
 pub use local::{enhance, local_action};
 pub use media::prepare;
-pub use search::{DEFAULT_SEARCH_SOURCE, SearchPage, is_search_source, search};
+pub use search::{
+    DEFAULT_SEARCH_SOURCE, SEARCH_PLATFORMS, SearchError, SearchPage, is_search_source, search,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,18 +35,22 @@ pub type Result<T> = std::result::Result<T, Failure>;
 
 const API_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+/// `None` means over the size limit; transport errors remain distinguishable for retries.
+async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<Option<Vec<u8>>> {
     if response.content_length().is_some_and(|n| n > limit as u64) {
-        return None;
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await? {
         if chunk.len() > limit - bytes.len() {
-            return None;
+            return Ok(None);
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 static API_CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);

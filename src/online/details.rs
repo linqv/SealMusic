@@ -75,7 +75,7 @@ const PRODUCTION_ENDPOINTS: Endpoints = Endpoints {
 async fn fetch_bytes(req: RequestBuilder, limit: usize) -> Option<Vec<u8>> {
     let response =
         req.timeout(Duration::from_secs(20)).send().await.ok()?.error_for_status().ok()?;
-    read_bounded(response, limit).await
+    read_bounded(response, limit).await.ok().flatten()
 }
 
 async fn fetch_text(req: RequestBuilder) -> Option<String> {

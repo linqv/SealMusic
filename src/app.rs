@@ -19,6 +19,7 @@ use crate::{
         lyrics::{LyricLine, group_for_display},
         metadata::{AmbientCovers, CoverImage},
     },
+    online::SearchError,
     player::{
         self,
         command::{Controls, PlayerCommand as Cmd},
@@ -556,6 +557,70 @@ fn show_window(ui: &MainWindow, sync: &Rc<UiSync>) {
     refresh_lyrics(ui, sync, pos);
 }
 
+// Use the worker's monotonic deadlines, not a count of UI ticks. Only refresh the
+// status messages while waiting; the track model and scroll position stay intact.
+fn catalog_status(
+    ui: &MainWindow,
+    sync: &Rc<UiSync>,
+    retry_at: Option<Instant>,
+    failures: Vec<(&'static str, SearchError)>,
+) {
+    sync.catalog_timer.stop();
+    let update = move |ui: &MainWindow| {
+        let now = Instant::now();
+        let seconds = |at: Option<Instant>| {
+            at.map_or(0, |at| at.saturating_duration_since(now).as_secs_f64().ceil() as i32)
+        };
+        let lx = ui.global::<OnlineGlobal>();
+        let messages: Vec<_> = failures
+            .iter()
+            .map(|&(source, err)| {
+                let mut message = SearchFailure {
+                    source: source.into(),
+                    ..Default::default()
+                };
+                message.issue = match err {
+                    SearchError::Timeout => SearchIssue::Timeout,
+                    SearchError::Network => SearchIssue::Network,
+                    SearchError::Http(code) => {
+                        message.code = code.to_shared_string();
+                        SearchIssue::Http
+                    }
+                    SearchError::Platform(code) => {
+                        message.code = code.to_shared_string();
+                        SearchIssue::Platform
+                    }
+                    SearchError::RateLimited(at) => {
+                        message.seconds = seconds(at);
+                        SearchIssue::RateLimited
+                    }
+                    SearchError::InvalidResponse => SearchIssue::InvalidResponse,
+                    SearchError::BodyTooLarge => SearchIssue::BodyTooLarge,
+                };
+                message
+            })
+            .collect();
+        let wait = seconds(retry_at);
+        let ticking = wait > 0 || messages.iter().any(|m| m.seconds > 0);
+        lx.set_catalog_retry_seconds(wait);
+        lx.set_catalog_can_retry(messages.iter().any(|m| m.seconds == 0));
+        lx.set_catalog_failures(slint::ModelRc::new(slint::VecModel::from(messages)));
+        ticking
+    };
+    if update(ui) {
+        let weak = ui.as_weak();
+        let state = Rc::downgrade(sync);
+        sync.catalog_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let Some(ui) = weak.upgrade()
+                && !update(&ui)
+                && let Some(sync) = state.upgrade()
+            {
+                sync.catalog_timer.stop();
+            }
+        });
+    }
+}
+
 fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
     let display = ui.global::<DisplayGlobal>();
     let playback = ui.global::<PlaybackGlobal>();
@@ -659,9 +724,8 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
             lx.set_catalog_query(view.query.into());
             lx.set_catalog_page(view.page as i32);
             lx.set_catalog_busy(view.busy);
-            lx.set_catalog_failed(view.failed);
             lx.set_catalog_next(view.has_next);
-            lx.set_catalog_partial_failure(view.partial_failure);
+            catalog_status(ui, sync, view.retry_at, view.failures);
             lx.set_catalog_rows(model(view.rows));
         }
         Event::Script(script, saved, importing) => {
@@ -731,6 +795,7 @@ struct UiSync {
     controls: Controls,
     state: RefCell<Arc<PlaybackState>>,
     playback_timer: slint::Timer,
+    catalog_timer: slint::Timer,
     timeline: RefCell<Rc<[LineTiming]>>,
     raw_lyrics: RefCell<Arc<[LyricLine]>>,
     liked: RefCell<HashSet<slint::SharedString>>,
@@ -890,6 +955,7 @@ fn register_callbacks(
     on_cmd!(lx, on_search_catalog, |source, q, page| {
         Cmd::SearchCatalog(source.into(), q.into(), page as u32)
     });
+    on_cmd!(lx, on_retry_catalog, || Cmd::RetryCatalog);
     on_cmd!(lx, on_cancel_catalog, || Cmd::CancelCatalog);
     on_cmd!(lx, on_play_catalog, |id| Cmd::PlayCatalog(TrackId(id)));
     on_cmd!(lx, on_play_local_source, |id| Cmd::PlayLocalSource(TrackId(id)));
@@ -1111,6 +1177,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         controls: controls.clone(),
         state: RefCell::new(Arc::new(PlaybackState::default())),
         playback_timer: slint::Timer::default(),
+        catalog_timer: slint::Timer::default(),
         timeline: RefCell::new(Rc::from([])),
         raw_lyrics: RefCell::new(Arc::from([])),
         liked: RefCell::new(HashSet::new()),

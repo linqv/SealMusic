@@ -1046,6 +1046,10 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 self.search_catalog(source, query, page);
                 return Ok(());
             }
+            Cmd::RetryCatalog => {
+                self.retry_catalog();
+                return Ok(());
+            }
             Cmd::CancelCatalog => {
                 self.cancel_catalog(false);
                 return Ok(());
@@ -2091,6 +2095,102 @@ mod tests {
             assert!(h.core.queue.get(&liked_id).is_some());
         }
 
+        fn last_catalog(h: &TestHarness) -> online::CatalogView {
+            let events = h.events.lock().unwrap();
+            let Event::Catalog(view) = events.last().unwrap() else {
+                panic!("expected catalog")
+            };
+            view.clone()
+        }
+
+        #[test]
+        fn aggregate_search_publishes_progress_retries_only_failures_and_reuses_pages() {
+            use crate::online::{SearchError, SearchPage};
+            let mut h = TestHarness::new(1);
+            let all = || Cmd::SearchCatalog("all".into(), "Fade".into(), 1);
+            h.core.handle(all()).unwrap();
+            let page = |ids: &[u64], has_next| SearchPage {
+                tracks: ids.iter().map(|&id| wy_track(id, "Song").track().unwrap()).collect(),
+                has_next,
+            };
+            let first = page(&[1, 2], false);
+            let another = page(&[3], true);
+            let expected = [
+                first.tracks[0].id.clone(),
+                another.tracks[0].id.clone(),
+                first.tracks[1].id.clone(),
+            ];
+            let finish = |h: &mut TestHarness, source, result| {
+                let id = h.core.online.search_id(source).unwrap();
+                h.core.complete_online(online::Completion::Search(id, result));
+                id
+            };
+            finish(&mut h, "wy", Ok(another));
+            let view = last_catalog(&h);
+            assert!(view.busy && view.has_next);
+            assert_eq!(view.rows[0].id, expected[1]);
+            let failed_id = finish(&mut h, "kg", Err(SearchError::Timeout));
+            finish(&mut h, "kw", Ok(first));
+            finish(&mut h, "tx", Ok(page(&[], false)));
+            finish(&mut h, "mg", Ok(page(&[], false)));
+            let view = last_catalog(&h);
+            assert!(!view.busy && view.has_next);
+            assert_eq!(view.failures, [("kg", SearchError::Timeout)]);
+            assert!(view.rows.iter().map(|t| &t.id).eq(expected.iter()));
+
+            h.core.handle(Cmd::RetryCatalog).unwrap();
+            let view = last_catalog(&h);
+            assert!(view.busy && view.failures.is_empty());
+            assert!(view.rows.iter().map(|t| &t.id).eq(expected.iter()));
+            assert!(h.core.online.search_id("kw").is_none());
+            h.core.complete_online(online::Completion::Search(failed_id, Ok(page(&[9], true))));
+            assert!(last_catalog(&h).busy);
+            finish(&mut h, "kg", Ok(page(&[4], false)));
+            assert!(!last_catalog(&h).busy);
+            h.core.handle(Cmd::CancelCatalog).unwrap();
+            h.core.handle(all()).unwrap();
+            let view = last_catalog(&h);
+            assert!(!view.busy && view.failures.is_empty());
+            assert_eq!(view.rows.len(), 4);
+            h.core.handle(Cmd::SearchCatalog("wy".into(), " Fade ".into(), 1)).unwrap();
+            let view = last_catalog(&h);
+            assert!(!view.busy && view.has_next);
+            assert_eq!(view.rows.len(), 1);
+        }
+
+        #[test]
+        fn search_qq_waits_once_and_shares_cooldown_without_blocking_aggregate() {
+            use crate::online::{SEARCH_PLATFORMS, SearchError};
+            let mut h = TestHarness::new(1);
+            let search = || Cmd::SearchCatalog("tx".into(), "Fade".into(), 1);
+            let until = Instant::now() + Duration::from_secs(30);
+            let limited = SearchError::RateLimited(Some(until));
+            h.core.handle(search()).unwrap();
+            let first = h.core.online.search_id("tx").unwrap();
+            h.core.complete_online(online::Completion::Search(first, Err(limited)));
+            assert_eq!(last_catalog(&h).retry_at, Some(until));
+            let retry = h.core.online.search_id("tx").unwrap();
+            assert_ne!(first, retry);
+            h.core.complete_online(online::Completion::Search(retry, Err(limited)));
+            let view = last_catalog(&h);
+            assert!(!view.busy && view.retry_at.is_none());
+            assert_eq!(view.failures, [("tx", limited)]);
+
+            h.core.handle(Cmd::SearchCatalog("all".into(), "Other".into(), 2)).unwrap();
+            assert!(h.core.online.search_id("tx").is_none());
+            for source in SEARCH_PLATFORMS.into_iter().filter(|&s| s != "tx") {
+                let id = h.core.online.search_id(source).unwrap();
+                h.core.complete_online(online::Completion::Search(id, Err(SearchError::Network)));
+            }
+            let view = last_catalog(&h);
+            assert!(!view.busy && view.rows.is_empty());
+            assert_eq!(view.failures.len(), 5);
+            h.core.handle(search()).unwrap();
+            assert_eq!(last_catalog(&h).retry_at, Some(until));
+            h.core.handle(Cmd::AbortCatalogSearch).unwrap();
+            assert_eq!(last_catalog(&h).page, 0);
+        }
+
         #[test]
         fn search_catalog_handles_abort_invalid_source_and_collection_playback() {
             let mut h = TestHarness::new(1);
@@ -2102,7 +2202,7 @@ mod tests {
             assert!(h.events.lock().unwrap().iter().any(
                 |ev| matches!(ev, Event::Catalog(v) if v.source == "wy" && v.page == 1 && v.busy)
             ));
-            let search_id = h.core.online.search_id().unwrap();
+            let search_id = h.core.online.search_id("wy").unwrap();
             h.events.lock().unwrap().clear();
             h.core.handle(Cmd::AbortCatalogSearch).unwrap();
             assert!(
@@ -2117,19 +2217,17 @@ mod tests {
                 Ok(crate::online::SearchPage {
                     tracks: vec![],
                     has_next: false,
-                    partial_failure: false,
                 }),
             ));
 
             h.core.handle(Cmd::SearchCatalog("wy".into(), "Fade".into(), 2)).unwrap();
-            let completed_id = h.core.online.search_id().unwrap();
+            let completed_id = h.core.online.search_id("wy").unwrap();
             let catalog_track = wy_track(901, "CatalogSong").track().unwrap();
             h.core.complete_online(online::Completion::Search(
                 completed_id,
                 Ok(crate::online::SearchPage {
                     tracks: vec![catalog_track.clone()],
                     has_next: true,
-                    partial_failure: false,
                 }),
             ));
             h.events.lock().unwrap().clear();
