@@ -283,19 +283,7 @@ pub fn group_for_display(lines: &[LyricLine], track_duration: f32) -> Vec<Displa
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    struct TempCleanup(Vec<PathBuf>);
-
-    impl Drop for TempCleanup {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
 
     #[test]
     fn parses_bom_zero_and_repeated_stamps_in_time_order() {
@@ -372,13 +360,9 @@ mod tests {
 
     #[test]
     fn read_lyrics_prefers_embedded_and_falls_back_to_sidecar_lrc() {
-        let base =
-            std::env::temp_dir().join(format!("sealmusic_lyrics_test_{}", std::process::id()));
-        let audio_path = base.with_extension("flac");
-        let lrc_path = base.with_extension("lrc");
-        let _cleanup = TempCleanup(vec![lrc_path.clone()]);
-
-        std::fs::write(&lrc_path, "[00:05.00]Sidecar line\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let audio_path = dir.path().join("song.flac");
+        std::fs::write(audio_path.with_extension("lrc"), "[00:05.00]Sidecar line\n").unwrap();
 
         let embedded_first = read_lyrics(&audio_path, Some("[00:01.00]Embedded line"));
         assert_eq!(embedded_first.len(), 1);

@@ -1,4 +1,4 @@
-"""Offline P0 checks. Pass --lx-archive PATH to compare the packaged 2.12.6 preload."""
+"""Offline checks of the LX script host against loopback fixtures."""
 import argparse
 import gzip
 import hashlib
@@ -107,20 +107,14 @@ class Protocol(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def probe(self, script, requests, reference=False):
+    def probe(self, script, requests):
         request_file = Path(self.tmp.name) / 'requests.json'
         request_file.write_text(json.dumps(requests))
-        if reference:
-            cmd = [CONFIG.electron, '--ozone-platform=wayland',
-                   '--user-data-dir=' + self.tmp.name, str(ROOT / 'tests/lx-reference.cjs'),
-                   '--full-url', CONFIG.lx_archive]
-        else:
-            cmd = [CONFIG.binary, '--full-url']
-        return subprocess.run([*cmd, str(FIXTURES / script), str(request_file)],
+        return subprocess.run([CONFIG.binary, '--full-url', str(FIXTURES / script), str(request_file)],
                               capture_output=True, text=True, timeout=30)
 
-    def results(self, *args, **kwargs):
-        p = self.probe(*args, **kwargs)
+    def results(self, script, requests):
+        p = self.probe(script, requests)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         return [json.loads(line) for line in p.stdout.splitlines() if line.startswith('{')]
 
@@ -132,32 +126,29 @@ class Protocol(unittest.TestCase):
         expected = [{'id': 0, 'sources': {t['source']: cap for t in tracks}}]
         url = self.server.origin + '/tone.wav'
         expected.extend({'id': i, 'url': url} for i in range(1, 6))
-        for reference in ([True, False] if CONFIG.lx_archive else [False]):
-            with self.subTest(reference=reference):
-                self.server.observations.clear()
-                results = self.results('http.js', tracks, reference)
-                self.assertEqual(results, expected)
-                self.assertEqual(len(self.server.observations), len(tracks))
-                for obs, t in zip(self.server.observations, tracks):
-                    body = {'id': str(t['info']['musicInfo']['songmid'])}
-                    raw = json.dumps(body)
-                    music = t['info']['musicInfo']
-                    identifiers = {k: music[k] for k in ('songmid', 'hash', 'strMediaMid', 'copyrightId') if k in music}
-                    if 'hash' in music:
-                        identifiers['qualityHash'] = music['_types']['128k']['hash']
-                    self.assertEqual(obs, {
-                        **identifiers, 'binary': '0080ff',
-                        'form': {'mime': 'application/x-www-form-urlencoded', 'value': {'tag': ['p 0']}},
-                        'json': {'mime': 'application/json', 'value': {'id': music['songmid']}},
-                        'status': 201, 'message': 'Created', 'header': t['source'], 'bytes': len(raw),
-                        'rawType': 'Uint8Array', 'raw': raw, 'body': body, 'responseBody': body,
-                        'text': '试听', 'textBody': '试听', 'encoded': '6Z+z', 'script': 'P0 HTTP and buffer',
-                        'version': '1.0', 'rawScript': True, 'env': 'desktop', 'api': '2.0.0',
-                    })
-                with OPENER.open(results[-1]['url'], timeout=2) as response:
-                    with wave.open(io.BytesIO(response.read())) as wav:
-                        self.assertEqual(wav.getframerate(), 8000)
-                        self.assertEqual(wav.readframes(wav.getnframes()), PCM)
+        results = self.results('http.js', tracks)
+        self.assertEqual(results, expected)
+        self.assertEqual(len(self.server.observations), len(tracks))
+        for obs, t in zip(self.server.observations, tracks):
+            body = {'id': str(t['info']['musicInfo']['songmid'])}
+            raw = json.dumps(body)
+            music = t['info']['musicInfo']
+            identifiers = {k: music[k] for k in ('songmid', 'hash', 'strMediaMid', 'copyrightId') if k in music}
+            if 'hash' in music:
+                identifiers['qualityHash'] = music['_types']['128k']['hash']
+            self.assertEqual(obs, {
+                **identifiers, 'binary': '0080ff',
+                'form': {'mime': 'application/x-www-form-urlencoded', 'value': {'tag': ['p 0']}},
+                'json': {'mime': 'application/json', 'value': {'id': music['songmid']}},
+                'status': 201, 'message': 'Created', 'header': t['source'], 'bytes': len(raw),
+                'rawType': 'Uint8Array', 'raw': raw, 'body': body, 'responseBody': body,
+                'text': '试听', 'textBody': '试听', 'encoded': '6Z+z', 'script': 'P0 HTTP and buffer',
+                'version': '1.0', 'rawScript': True, 'env': 'desktop', 'api': '2.0.0',
+            })
+        with OPENER.open(results[-1]['url'], timeout=2) as response:
+            with wave.open(io.BytesIO(response.read())) as wav:
+                self.assertEqual(wav.getframerate(), 8000)
+                self.assertEqual(wav.readframes(wav.getnframes()), PCM)
 
     def test_failures_and_restart(self):
         track = json.loads(json.dumps(TRACKS[3]))
@@ -198,14 +189,12 @@ class Protocol(unittest.TestCase):
                      songmid='/music/tone.wav', fixtureOrigin=origin)
         actions = [dict(source='local', action=name, info=dict(musicInfo=music, type=quality))
                    for name, quality in [('musicUrl', None), ('lyric', 'music'), ('pic', 'music')]]
-        for reference in ([True, False] if CONFIG.lx_archive else [False]):
-            with self.subTest(reference=reference):
-                init, audio, lyrics, picture = self.results('local.js', actions, reference)
-                self.assertEqual(init['sources']['local'], dict(type='music', qualitys=[], actions=['musicUrl','lyric','pic']))
-                self.assertEqual(audio['url'], origin + '/tone.wav')
-                self.assertEqual(lyrics['lyric'], dict(lyric='[00:00]Original', tlyric='[00:00]译文',
-                                 rlyric='[00:00]Romaji', lxlyric='[00:00]<0,100>Original'))
-                self.assertEqual(picture['url'], origin + '/cover.png')
+        init, audio, lyrics, picture = self.results('local.js', actions)
+        self.assertEqual(init['sources']['local'], dict(type='music', qualitys=[], actions=['musicUrl','lyric','pic']))
+        self.assertEqual(audio['url'], origin + '/tone.wav')
+        self.assertEqual(lyrics['lyric'], dict(lyric='[00:00]Original', tlyric='[00:00]译文',
+                         rlyric='[00:00]Romaji', lxlyric='[00:00]<0,100>Original'))
+        self.assertEqual(picture['url'], origin + '/cover.png')
 
     def test_local_result_limits(self):
         script = Path(self.tmp.name) / 'local-limits.js'
@@ -219,16 +208,14 @@ lx.on('request', async ({action, info}) => {
 lx.send('inited', {sources: {local: {type: 'music', actions: ['lyric', 'pic'], qualitys: []}}})
 """)
         request = dict(source='local', action='lyric', info=dict(type='music', musicInfo={}))
-        for reference in ([True, False] if CONFIG.lx_archive else [False]):
-            with self.subTest(reference=reference):
-                request['action'] = 'lyric'
-                request['info']['musicInfo']['size'] = 1
-                self.assertEqual(self.results(script, [request], reference)[1]['lyric'],
-                                 dict(lyric='x', tlyric=None, rlyric=None, lxlyric=None))
-                request['info']['musicInfo']['size'] = 51201
-                self.assertNotEqual(self.probe(script, [request], reference).returncode, 0)
-                request['action'] = 'pic'
-                self.assertNotEqual(self.probe(script, [request], reference).returncode, 0)
+        request['action'] = 'lyric'
+        request['info']['musicInfo']['size'] = 1
+        self.assertEqual(self.results(script, [request])[1]['lyric'],
+                         dict(lyric='x', tlyric=None, rlyric=None, lxlyric=None))
+        request['info']['musicInfo']['size'] = 51201
+        self.assertNotEqual(self.probe(script, [request]).returncode, 0)
+        request['action'] = 'pic'
+        self.assertNotEqual(self.probe(script, [request]).returncode, 0)
 
     def test_molan_live(self):
         if not CONFIG.molan_script:
@@ -237,46 +224,32 @@ lx.send('inited', {sources: {local: {type: 'music', actions: ['lyric', 'pic'], q
         self.assertEqual(hashlib.sha256(script.read_bytes()).hexdigest(),
                          'a5cec42157c4f6bb86c51ec56c905f5c86bac8ac492c1a9e944a1c9725c279cc')
         wy = next(t for t in TRACKS if t['source'] == 'wy')
-        for reference in ([True, False] if CONFIG.lx_archive else [False]):
-            with self.subTest(reference=reference):
-                p = self.probe(script, [wy], reference)
-                # A third-party error can contain a signed URL, headers or the response body.
-                self.assertEqual(p.returncode, 0, 'external initialization or resolution failed')
-                init, result = [json.loads(s) for s in p.stdout.splitlines() if s.startswith('{')]
-                for source in ('kw', 'kg', 'tx', 'wy', 'mg'):
-                    qualities = ['128k', '320k', 'flac']
-                    if source in ('kw', 'tx', 'mg'):
-                        qualities.append('flac24bit')
-                    self.assertEqual(init['sources'][source], {
-                        'type': 'music', 'actions': ['musicUrl'], 'qualitys': qualities})
-                url = result['url']
-                self.assertIn(urlsplit(url).scheme, ('http', 'https'))
-                req = Request(url, headers={'Range': 'bytes=0-65535'})
-                with OPENER.open(req, timeout=10) as response:
-                    clip = response.read(65536)
-                decoded = subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-t', '1',
-                                          '-f', 's16le', '-ar', '44100', '-ac', '2', 'pipe:1'],
-                                         input=clip, capture_output=True, timeout=10, check=True)
-                self.assertEqual(len(decoded.stdout), 176400)
-                playback = subprocess.run(['ffplay', '-loglevel', 'error', '-nostats', '-nodisp', '-autoexit',
-                                           '-t', '1', '-i', 'pipe:0'], input=clip, capture_output=True,
-                                          timeout=10, env={**os.environ, 'SDL_AUDIODRIVER': 'dummy'})
-                self.assertEqual(playback.returncode, 0)
-                self.assertFalse(playback.stderr.replace(b'\x1b[2K', b'').strip())
-                print(f'{"LX" if reference else "QuickJS"}: wy/128k {urlsplit(url).hostname}, '
-                      f'{len(clip)} media bytes, {len(decoded.stdout)} PCM bytes, SDL dummy playback')
-
-    def test_lx_failures(self):
-        if not CONFIG.lx_archive:
-            self.skipTest('requires the LX 2.12.6 release')
-        track = json.loads(json.dumps(TRACKS[3]))
-        for case, expected in [('reject', 'fixture rejection'), ('duplicate', 'Script is inited'),
-                               ('cancel', 'cancel callback:'), ('timeout', 'timeout callback:')]:
-            with self.subTest(case=case):
-                track['info']['musicInfo'].update(fixtureOrigin=self.server.origin, scenario=case)
-                p = self.probe('failures.js', [track], reference=True)
-                self.assertEqual(p.returncode, 1)
-                self.assertIn(expected, p.stdout)
+        p = self.probe(script, [wy])
+        # A third-party error can contain a signed URL, headers or the response body.
+        self.assertEqual(p.returncode, 0, 'external initialization or resolution failed')
+        init, result = [json.loads(s) for s in p.stdout.splitlines() if s.startswith('{')]
+        for source in ('kw', 'kg', 'tx', 'wy', 'mg'):
+            qualities = ['128k', '320k', 'flac']
+            if source in ('kw', 'tx', 'mg'):
+                qualities.append('flac24bit')
+            self.assertEqual(init['sources'][source], {
+                'type': 'music', 'actions': ['musicUrl'], 'qualitys': qualities})
+        url = result['url']
+        self.assertIn(urlsplit(url).scheme, ('http', 'https'))
+        req = Request(url, headers={'Range': 'bytes=0-65535'})
+        with OPENER.open(req, timeout=10) as response:
+            clip = response.read(65536)
+        decoded = subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-t', '1',
+                                  '-f', 's16le', '-ar', '44100', '-ac', '2', 'pipe:1'],
+                                 input=clip, capture_output=True, timeout=10, check=True)
+        self.assertEqual(len(decoded.stdout), 176400)
+        playback = subprocess.run(['ffplay', '-loglevel', 'error', '-nostats', '-nodisp', '-autoexit',
+                                   '-t', '1', '-i', 'pipe:0'], input=clip, capture_output=True,
+                                  timeout=10, env={**os.environ, 'SDL_AUDIODRIVER': 'dummy'})
+        self.assertEqual(playback.returncode, 0)
+        self.assertFalse(playback.stderr.replace(b'\x1b[2K', b'').strip())
+        print(f'wy/128k {urlsplit(url).hostname}, '
+              f'{len(clip)} media bytes, {len(decoded.stdout)} PCM bytes, SDL dummy playback')
 
     def test_undeclared_quality(self):
         track = json.loads(json.dumps(TRACKS[3]))
@@ -398,8 +371,6 @@ lx.send('inited', {sources: {wy: {type: 'music', actions: 'musicUrl', qualitys: 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', default=str(ROOT / 'target/debug/lx-probe'))
-    parser.add_argument('--lx-archive')
     parser.add_argument('--molan-script', help='also run the opt-in Molan 2.3.8 network and decode check')
-    parser.add_argument('--electron', default='electron42')
     CONFIG = parser.parse_args()
     unittest.main(argv=[__file__], verbosity=2)

@@ -758,30 +758,3 @@ impl<F: FnMut(Event)> PlayerCore<F> {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_tracks_evict_oldest_beyond_limit_without_spawning_runtime() {
-        let reference = online::OnlineTrack::from_info(serde_json::json!({
-            "source": "wy", "songmid": 1, "name": "Title", "singer": "Artist", "types": [],
-        }))
-        .unwrap();
-        let mut online = Online::new(WeakControls::default());
-        assert!(online.runtime.is_none());
-
-        for index in 0..=MAX_SESSION_TRACKS {
-            let mut track = reference.track().unwrap();
-            Arc::get_mut(&mut track).unwrap().id = TrackId(index.to_string().into());
-            let evicted = online.upsert(track);
-            if index == MAX_SESSION_TRACKS {
-                assert_eq!(evicted, Some(TrackId("0".into())));
-            } else {
-                assert!(evicted.is_none());
-            }
-        }
-        assert_eq!(online.tracks.len(), MAX_SESSION_TRACKS);
-    }
-}

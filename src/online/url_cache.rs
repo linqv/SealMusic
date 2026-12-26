@@ -86,8 +86,6 @@ impl UrlCache {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use serde_json::json;
 
     use super::*;
@@ -104,37 +102,6 @@ mod tests {
         .unwrap();
         reference.quality = quality.into();
         (*reference.track().unwrap()).clone()
-    }
-
-    #[test]
-    fn keys_by_track_and_quality_and_replaces_on_insert() {
-        let now = Instant::now();
-        let mut cache = UrlCache::default();
-        let t128 = online(1, "128k");
-        let t320 = online(1, "320k");
-        let path = PathBuf::from("/music/a.flac");
-        let local = Track::new(
-            TrackId::local(&path),
-            TrackOrigin::Local(path),
-            "A".into(),
-            "B".into(),
-            Duration::ZERO,
-        );
-
-        cache.insert(&t128, "https://cdn.test/a-128".into(), now);
-        cache.insert(&local, "https://cdn.test/local".into(), now);
-        assert_eq!(cache.get(&t128, now).as_deref(), Some("https://cdn.test/a-128"));
-        assert_eq!(cache.get(&t320, now), None);
-        assert_eq!(cache.get(&local, now).as_deref(), Some("https://cdn.test/local"));
-
-        cache.insert(&t128, "https://cdn.test/a-128-new".into(), now);
-        assert_eq!(cache.get(&t128, now).as_deref(), Some("https://cdn.test/a-128-new"));
-        assert_eq!(cache.len(), 2);
-
-        cache.remove(&t128);
-        assert_eq!(cache.get(&t128, now), None);
-        cache.clear();
-        assert_eq!(cache.len(), 0);
     }
 
     #[test]

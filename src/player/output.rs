@@ -33,8 +33,6 @@ pub(super) struct Output {
 
 struct Active {
     requested: Format,
-    #[cfg(test)]
-    used_default_fallback: bool,
     mixer: Mixer,
     drain: Duration,
     _sink: Option<MixerDeviceSink>,
@@ -64,11 +62,6 @@ impl Output {
 
     pub(super) fn is_open(&self) -> bool {
         self.active.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn used_default_fallback(&self) -> bool {
-        self.active.as_ref().is_some_and(|active| active.used_default_fallback)
     }
 
     pub(super) fn reset_retries(&mut self) {
@@ -134,7 +127,6 @@ impl Output {
             if let Some(mixer) = self.test_mixer.as_ref() {
                 self.active = Some(Active {
                     requested: format,
-                    used_default_fallback: use_default,
                     mixer: mixer.clone(),
                     drain: Duration::ZERO,
                     _sink: None,
@@ -157,8 +149,6 @@ impl Output {
                 };
                 self.active = Some(Active {
                     requested: format,
-                    #[cfg(test)]
-                    used_default_fallback: use_default,
                     mixer: sink.mixer().clone(),
                     drain,
                     _sink: Some(sink),
@@ -286,24 +276,24 @@ mod tests {
         };
 
         output.mixer(format_a, &tx).unwrap();
-        assert!(!output.used_default_fallback());
+        assert!(output.default_config_for.is_none());
 
         output.stream_failed(ErrorKind::UnsupportedConfig);
         output.mixer(format_a, &tx).unwrap();
-        assert!(output.used_default_fallback());
+        assert!(output.default_config_for.is_some());
 
         output.mixer(format_b, &tx).unwrap();
-        assert!(!output.used_default_fallback());
+        assert!(output.default_config_for.is_none());
 
         // First failure retries native configuration; second failure falls back to default.
         output.stream_failed(ErrorKind::StreamInvalidated);
         assert!(output.schedule_retry());
         output.mixer(format_b, &tx).unwrap();
-        assert!(!output.used_default_fallback());
+        assert!(output.default_config_for.is_none());
 
         output.stream_failed(ErrorKind::StreamInvalidated);
         assert!(output.schedule_retry());
         output.mixer(format_b, &tx).unwrap();
-        assert!(output.used_default_fallback());
+        assert!(output.default_config_for.is_some());
     }
 }

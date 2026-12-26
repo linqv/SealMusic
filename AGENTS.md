@@ -14,7 +14,6 @@ Instructions for AI coding agents working in this repository.
 - Runtime smoke check: `./target/release/sealmusic --check-runtime`
 - Unit tests: `cargo test`
 - MPRIS live D-Bus test: `dbus-run-session -- cargo test mpris_dbus_roundtrip -- --ignored`
-- Library benchmark: `SEALMUSIC_BENCH_DIR=<dir> cargo test --release measure_library -- --ignored --nocapture`
 - Format (requires nightly): `cargo +nightly fmt`
 - Lint: `cargo clippy --all-targets --all-features -- -D warnings`
 - Pre-commit check: `cargo +nightly fmt --check && cargo clippy --all-targets --all-features -- -D warnings`
@@ -78,7 +77,7 @@ Instructions for AI coding agents working in this repository.
 - **Add Slint component:** Create file in `ui/`, import in `ui/app.slint`, check `src/slint_types.rs` exports and `src/app.rs` wiring.
 
 ## Existing Docs
-- [tools/lx-probe/README.md](tools/lx-probe/README.md) — LX custom source P0 probe and verification record
+- [tools/lx-probe/README.md](tools/lx-probe/README.md) — LX custom source host: tests, differences from LX Music, limits
 - [README.md](README.md) — English overview
 - [README-zh.md](README-zh.md) — Chinese overview
 - [.agents/skills/i18n-update/SKILL.md](.agents/skills/i18n-update/SKILL.md) — i18n workflow
