@@ -1,0 +1,4 @@
+# makepkg build outputs. It locks pkg/ during build(), and cargo must not scan it.
+/src/
+/pkg/
+*.pkg.tar.*
