@@ -7,7 +7,7 @@ use crate::slint_types::OnlineIssue;
 
 const LIMIT: u64 = 256 * 1024 * 1024;
 
-fn url_has_expired_param(url: &Url) -> bool {
+pub(super) fn url_has_expired_param(url: &Url) -> bool {
     url.query_pairs().any(|(k, v)| {
         k.eq_ignore_ascii_case("expires")
             && v.parse::<u64>().is_ok_and(|timestamp| {
@@ -37,39 +37,73 @@ fn origin_label(url: &str) -> String {
     Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "<invalid>".into())
 }
 
+async fn send(client: &Client, url: &str, context: &str) -> Result<Response> {
+    client.get(url).send().await.map_err(|e| {
+        log::warn!("Media request failed ({context}, {}): {}", origin_label(url), e.without_url());
+        (OnlineIssue::Transfer, context.to_owned())
+    })
+}
+
+fn require_success(response: Response, url: &str, context: &str) -> Result<Response> {
+    if !response.status().is_success() {
+        let code = response.status().as_u16();
+        log::warn!("Media HTTP error ({context}, {}): HTTP {code}", origin_label(url));
+        return Err((OnlineIssue::Transfer, format!("HTTP {code}")));
+    }
+    Ok(response)
+}
+
+/// Returns the response together with the URL that produced it.
 async fn fetch_response(
     client: &Client,
     context: &str,
     mut resolve: impl AsyncFnMut() -> Result<String>,
-) -> Result<Response> {
+) -> Result<(Response, String)> {
     let mut retried = false;
     loop {
         let url = resolve().await?;
-        let origin = origin_label(&url);
-        let response = client.get(&url).send().await.map_err(|e| {
-            log::warn!("Media request failed ({context}, {origin}): {}", e.without_url());
-            (OnlineIssue::Transfer, context.to_owned())
-        })?;
+        let response = send(client, &url, context).await?;
         if !retried && expired(&url, &response) {
             retried = true;
-            log::info!("Media URL expired ({context}, {origin}); re-resolving once");
+            log::info!("Media URL expired ({context}, {}); re-resolving once", origin_label(&url));
             continue;
         }
-        if !response.status().is_success() {
-            let code = response.status().as_u16();
-            log::warn!("Media HTTP error ({context}, {origin}): HTTP {code}");
-            return Err((OnlineIssue::Transfer, format!("HTTP {code}")));
+        return Ok((require_success(response, &url, context)?, url));
+    }
+}
+
+/// Gives a cached URL one attempt. `None` means the caller should resolve again at
+/// the same quality, so an expired link never causes a quality downgrade.
+async fn open_cached(
+    client: &Client,
+    context: &str,
+    url: &str,
+    resume: bool,
+    finished: impl FnOnce() + Send + 'static,
+) -> Option<PreparedAudio> {
+    let attempt = async {
+        let response = require_success(send(client, url, context).await?, url, context)?;
+        download_and_decode(response, context, LIMIT, resume, finished).await
+    };
+    match attempt.await {
+        Ok(prepared) => {
+            log::debug!("Reusing cached media URL ({context})");
+            Some(prepared)
         }
-        return Ok(response);
+        Err(err) => {
+            log::info!("Cached media URL failed ({context}, {:?}); resolving again", err.0);
+            None
+        }
     }
 }
 
 pub async fn prepare(
     script: Script,
     action: serde_json::Value,
+    cached_url: Option<String>,
     alert: lx_probe::AlertHandler,
     resume: bool,
-    finished: impl FnOnce() + Send + 'static,
+    finished: impl FnOnce() + Clone + Send + 'static,
 ) -> Result<PreparedAudio> {
     let source = action["source"].as_str().unwrap_or_default();
     let context = action["info"]["type"]
@@ -78,10 +112,17 @@ pub async fn prepare(
         .unwrap_or_else(|| source.to_owned());
     let client = api_client().ok_or_else(|| (OnlineIssue::Transfer, context.clone()))?;
 
+    // A working cached URL never starts the script worker.
+    if let Some(url) = cached_url
+        && let Some(prepared) = open_cached(&client, &context, &url, resume, finished.clone()).await
+    {
+        return Ok(prepared);
+    }
+
     // The closure owns the script worker, so it exits as soon as fetch_response returns.
     let mut session = script.session(alert).await?;
     let label = context.clone();
-    let response = fetch_response(&client, &context, async move || {
+    let (response, url) = fetch_response(&client, &context, async move || {
         session.resolve(&action).await.map_err(|e| {
             log::warn!("LX source resolve failed ({label}): {}", sanitize_log(&e.to_string()));
             (OnlineIssue::Resolve, label.clone())
@@ -89,7 +130,9 @@ pub async fn prepare(
     })
     .await?;
 
-    download_and_decode(response, &context, LIMIT, resume, finished).await
+    let mut prepared = download_and_decode(response, &context, LIMIT, resume, finished).await?;
+    prepared.resolved_url = Some(url);
+    Ok(prepared)
 }
 
 #[cfg(test)]
@@ -164,7 +207,7 @@ mod tests {
         ]);
         let mut calls = 0usize;
         let decoder = runtime().block_on(async {
-            let response = fetch_response(&client(), "wy · flac", async || {
+            let (response, used) = fetch_response(&client(), "wy · flac", async || {
                 calls += 1;
                 Ok(if calls == 1 {
                     format!("{origin}/song.flac?expires=1")
@@ -174,6 +217,7 @@ mod tests {
             })
             .await
             .unwrap();
+            assert!(used.ends_with("expires=4102444800"));
             let (done, finished) = tokio::sync::oneshot::channel();
             let prepared = download_and_decode(response, "wy · flac", LIMIT, false, move || {
                 let _ = done.send(());
@@ -313,6 +357,43 @@ mod tests {
     }
 
     #[test]
+    fn cached_url_plays_directly_and_any_failure_asks_for_a_fresh_resolve() {
+        let audio = flac_bytes();
+        let len = audio.len().to_string();
+        let (origin, server) = serve(vec![
+            http_response(
+                "200 OK",
+                &[("Content-Type", "audio/flac"), ("Content-Length", &len)],
+                &audio,
+            ),
+            // A plain 403 carries no expiry evidence, yet a cached URL is still refreshed.
+            http_response("403 Forbidden", &[("Content-Length", "0")], b""),
+            http_response("200 OK", &[("Content-Length", "16")], b"<html>err</html>"),
+        ]);
+        runtime().block_on(async {
+            let c = client();
+            let url = format!("{origin}/cached");
+            let hit = open_cached(&c, "wy · 320k", &url, false, || {}).await.unwrap();
+            assert!(hit.resolved_url.is_none());
+            assert!(hit.source.total_duration().is_some_and(|d| !d.is_zero()));
+            drop(hit);
+            assert!(open_cached(&c, "wy · 320k", &url, false, || {}).await.is_none());
+            assert!(open_cached(&c, "wy · 320k", &url, false, || {}).await.is_none());
+        });
+        server.join().unwrap();
+        // Unreachable hosts fail the same way.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let refused = runtime().block_on(open_cached(
+            &client(),
+            "wy · 320k",
+            &format!("http://{closed}/gone"),
+            false,
+            || {},
+        ));
+        assert!(refused.is_none());
+    }
+
+    #[test]
     fn enforces_content_length_and_streaming_limits_and_reports_decode_errors() {
         // Content-Length over limit, streaming body over limit without Content-Length, and bad audio.
         let (origin, server) = serve(vec![
@@ -323,13 +404,13 @@ mod tests {
         runtime().block_on(async {
             let c = client();
 
-            let resp_cl =
+            let (resp_cl, _) =
                 fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/cl"))).await.unwrap();
             let err_cl =
                 download_and_decode(resp_cl, "wy · 128k", 128, false, || {}).await.err().unwrap();
             assert_eq!(err_cl, (OnlineIssue::Transfer, "256 MiB".into()));
 
-            let resp_stream =
+            let (resp_stream, _) =
                 fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/stream")))
                     .await
                     .unwrap();
@@ -339,9 +420,10 @@ mod tests {
                 .unwrap();
             assert_eq!(err_stream, (OnlineIssue::Transfer, "256 MiB".into()));
 
-            let resp_bad = fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/bad")))
-                .await
-                .unwrap();
+            let (resp_bad, _) =
+                fetch_response(&c, "wy · 128k", async || Ok(format!("{origin}/bad")))
+                    .await
+                    .unwrap();
             let err_bad = download_and_decode(resp_bad, "wy · 128k", LIMIT, false, || {})
                 .await
                 .err()

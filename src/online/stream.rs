@@ -380,6 +380,8 @@ pub struct PreparedAudio {
     pub source: Audio,
     pub stream: Option<Stream>,
     pub audio_quality: Option<AudioQuality>,
+    /// URL the LX source just returned for this audio; `None` when a cached URL was reused.
+    pub resolved_url: Option<String>,
 }
 
 async fn receive(
@@ -483,5 +485,6 @@ pub(super) async fn download_and_decode(
         }),
         stream: Some(stream),
         audio_quality,
+        resolved_url: None,
     })
 }

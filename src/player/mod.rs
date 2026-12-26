@@ -1720,6 +1720,7 @@ mod tests {
                 )),
                 stream: None,
                 audio_quality: None,
+                resolved_url: None,
             }
         }
 
@@ -2388,6 +2389,50 @@ mod tests {
                         .any(|ev| matches!(ev, Event::OnlineFailure((got, _)) if *got == issue))
                 );
             }
+        }
+
+        #[test]
+        fn url_cache_keeps_fresh_urls_and_drops_them_on_failure_or_source_change() {
+            let mut h = TestHarness::new(1);
+            h.core.cfg.lx_script = Some(fake_script(true));
+            let cached =
+                |h: &mut TestHarness, track: &Track| h.core.online.urls.get(track, Instant::now());
+
+            play_search_result(&mut h, &wy_track(960, "Cached"));
+            let id = h.core.online.pending_id().unwrap();
+            let t320 = h.core.online.pending_track().unwrap().clone();
+            let mut prepared = fixture_audio();
+            prepared.resolved_url = Some("https://cdn.test/960-320".into());
+            h.core.complete_online(online::Completion::Prepared(id, Ok(prepared)));
+            assert_eq!(cached(&mut h, &t320).as_deref(), Some("https://cdn.test/960-320"));
+
+            // A replay that reused the cached URL leaves the entry in place.
+            h.core.handle(Cmd::SetLoopMode(LoopMode::Track)).unwrap();
+            h.finish_track();
+            let replay = h.core.online.pending_id().unwrap();
+            assert_eq!(h.core.online.pending_track().map(|t| &t.id), Some(&t320.id));
+            h.core.complete_online(online::Completion::Prepared(replay, Ok(fixture_audio())));
+            assert_eq!(cached(&mut h, &t320).as_deref(), Some("https://cdn.test/960-320"));
+
+            // A failed load drops that quality's entry before falling back.
+            h.finish_track();
+            let failed = h.core.online.pending_id().unwrap();
+            h.core.complete_online(online::Completion::Prepared(
+                failed,
+                Err((OnlineIssue::Transfer, "HTTP 403".into())),
+            ));
+            assert_eq!(cached(&mut h, &t320), None);
+            assert_eq!(pending_quality(&h.core).as_deref(), Some("128k"));
+            let fallback = h.core.online.pending_id().unwrap();
+            let t128 = h.core.online.pending_track().unwrap().clone();
+            let mut prepared = fixture_audio();
+            prepared.resolved_url = Some("https://cdn.test/960-128".into());
+            h.core.complete_online(online::Completion::Prepared(fallback, Ok(prepared)));
+            assert_eq!(cached(&mut h, &t128).as_deref(), Some("https://cdn.test/960-128"));
+
+            // URLs from one LX source are never reused for another.
+            h.core.handle(Cmd::EnableScript(false)).unwrap();
+            assert_eq!(cached(&mut h, &t128), None);
         }
 
         #[test]

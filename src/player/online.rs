@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -83,6 +88,7 @@ pub(super) struct Online {
     pending: Option<Pending>,
     pub active_stream: Option<(u64, online::Stream)>,
     pub tracks: VecDeque<Arc<Track>>,
+    pub urls: online::UrlCache,
     idle_timer: Option<Job>,
     // Keep last so every Job and Stream drops (setting cancelled and waking
     // Condvars) before Runtime::drop waits on blocking tasks.
@@ -372,6 +378,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     }
 
     fn script_changed(&mut self) {
+        self.online.urls.clear();
         self.online.import_drain.take();
         self.online.shown_alert = false;
         if let Some(track) = self.state.track.clone().filter(|t| t.local_path().is_some()) {
@@ -461,10 +468,11 @@ impl<F: FnMut(Event)> PlayerCore<F> {
     ) {
         (self.publish)(Event::Loading(loading_label(&track), ctx.opts.status != Status::Playing));
         let resume = !ctx.opts.position.is_zero();
+        let cached_url = self.online.urls.get(&track, Instant::now());
         let job = self.online.spawn(|id, tx| async move {
             let alert = Online::alert_handler(tx.clone(), id);
             let transfer_tx = tx.clone();
-            let result = online::prepare(script, action, alert, resume, move || {
+            let result = online::prepare(script, action, cached_url, alert, resume, move || {
                 transfer_tx.send(PlayerCommand::OnlineDone(Completion::TransferEnded(id)));
             })
             .await;
@@ -563,6 +571,9 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                 true
             }
             Err(err) => {
+                if let Some(track) = &self.state.track {
+                    self.online.urls.remove(track);
+                }
                 self.online.drop_active_stream();
                 self.clear_sink();
                 self.state.input_seekable = false;
@@ -699,7 +710,10 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                     Ok(prepared)
                 });
                 match result {
-                    Ok(prepared) => {
+                    Ok(mut prepared) => {
+                        if let Some(url) = prepared.resolved_url.take() {
+                            self.online.urls.insert(&p.track, url, Instant::now());
+                        }
                         (self.publish)(Event::Loading(String::new(), false));
                         let old = self.state.track.clone();
                         if !p.ctx.opts.finished {
@@ -737,6 +751,7 @@ impl<F: FnMut(Event)> PlayerCore<F> {
                         }
                     }
                     Err(err) => {
+                        self.online.urls.remove(&p.track);
                         if matches!(
                             err.0,
                             OnlineIssue::Resolve | OnlineIssue::Transfer | OnlineIssue::Decode

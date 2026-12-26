@@ -22,8 +22,10 @@ const KW_SEARCH_URL: &str = concat!(
 );
 const KG_SEARCH_URL: &str = "http://songsearch.kugou.com/song_search_v2";
 const TX_SEARCH_URL: &str = "https://u.y.qq.com/cgi-bin/musics.fcg";
+const TX_SEARCH_MODULE: &str = "music.search.SearchCgiService";
 const WY_EAPI_URL: &str = "http://interface.music.163.com/eapi/batch";
-const WY_SEARCH_PATH: &str = "/api/search/song/list/page";
+// `/api/search/song/list/page` now answers anonymous clients with `code: 400`.
+const WY_SEARCH_PATH: &str = "/api/cloudsearch/pc";
 const MG_SEARCH_URL: &str = "https://jadeite.migu.cn/music_search/v3/search/searchAll";
 pub(super) const DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36";
 
@@ -42,16 +44,18 @@ pub fn is_search_source(source: &str) -> bool {
 /// `page` is 1-based; the caller rejects page 0.
 pub async fn search(source: &str, query: &str, page: u32) -> Result<SearchPage, ()> {
     if source == "all" {
+        // Waiting out QQ Music throttling would hold back every other platform's results,
+        // so the aggregate reports it as a partial failure instead.
         let (kw, kg, tx, wy, mg) = tokio::join!(
-            search_platform("kw", query, page),
-            search_platform("kg", query, page),
-            search_platform("tx", query, page),
-            search_platform("wy", query, page),
-            search_platform("mg", query, page),
+            search_platform("kw", query, page, false),
+            search_platform("kg", query, page, false),
+            search_platform("tx", query, page, false),
+            search_platform("wy", query, page, false),
+            search_platform("mg", query, page, false),
         );
         return merge_platform_pages([kw, kg, tx, wy, mg]);
     }
-    search_platform(source, query, page).await
+    search_platform(source, query, page, true).await
 }
 
 fn merge_platform_pages(pages: [Result<SearchPage, ()>; 5]) -> Result<SearchPage, ()> {
@@ -85,7 +89,25 @@ fn merge_platform_pages(pages: [Result<SearchPage, ()>; 5]) -> Result<SearchPage
     })
 }
 
-async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchPage, ()> {
+async fn search_platform(
+    source: &str,
+    query: &str,
+    page: u32,
+    wait_for_tx_throttle: bool,
+) -> Result<SearchPage, ()> {
+    let mut body = fetch_source_page(source, query, page).await?;
+    if wait_for_tx_throttle
+        && source == "tx"
+        && let Some(delay) = tx_throttle_delay(&body)
+    {
+        log::info!("QQ Music throttled the search; retrying in {} s", delay.as_secs());
+        tokio::time::sleep(delay).await;
+        body = fetch_source_page(source, query, page).await?;
+    }
+    parse_source_page(source, body, page)
+}
+
+async fn fetch_source_page(source: &str, query: &str, page: u32) -> Result<Value, ()> {
     let client = super::api_client().ok_or(())?;
     let request = match source {
         "kw" => {
@@ -119,13 +141,11 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
             let params = wy_eapi(
                 WY_SEARCH_PATH,
                 &json!({
-                    "keyword": query,
-                    "needCorrect": "1",
-                    "channel": "typing",
-                    "offset": u64::from(PAGE_SIZE) * u64::from(page - 1),
-                    "scene": "normal",
-                    "total": true,
+                    "s": query,
+                    "type": 1,
                     "limit": PAGE_SIZE,
+                    "offset": u64::from(PAGE_SIZE) * u64::from(page - 1),
+                    "total": true,
                 }),
             );
             client
@@ -178,8 +198,18 @@ async fn search_platform(source: &str, query: &str, page: u32) -> Result<SearchP
             log::warn!("Catalog search request failed ({source}): {}", err.without_url());
         })?;
     let bytes = read_bounded(response, API_BODY_LIMIT).await.ok_or(())?;
-    let body = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    parse_source_page(source, body, page)
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+/// QQ Music answers anonymous desktop searches with `code: 2001` for the rest of a server
+/// minute once it starts throttling them (seen from around second 28), and accepts them
+/// again when the next minute begins. Returns the wait until then, from the reply's `ts` (ms).
+fn tx_throttle_delay(body: &Value) -> Option<Duration> {
+    if number(&body[TX_SEARCH_MODULE]["code"]) != Some(2001) {
+        return None;
+    }
+    let ts = number(&body["ts"])?;
+    Some(Duration::from_millis(60_000 - ts % 60_000 + 500))
 }
 
 fn parse_source_page(source: &str, body: Value, page: u32) -> Result<SearchPage, ()> {
@@ -417,8 +447,8 @@ fn tx_request_body(query: &str, page: u32, search_id: &str) -> String {
             "uin": "0",
             "wid": "7223299733393904640",
         },
-        "music.search.SearchCgiService": {
-            "module": "music.search.SearchCgiService",
+        TX_SEARCH_MODULE: {
+            "module": TX_SEARCH_MODULE,
             "method": "DoSearchForQQMusicDesktop",
             "param": {
                 "grp": 1,
@@ -458,7 +488,7 @@ fn parse_tx(body: Value, page: u32) -> Result<SearchPage, ()> {
     if number(&body["code"]) != Some(0) {
         return Err(());
     }
-    let req = body.get("music.search.SearchCgiService").or_else(|| body.get("req")).ok_or(())?;
+    let req = body.get(TX_SEARCH_MODULE).or_else(|| body.get("req")).ok_or(())?;
     if number(&req["code"]) != Some(0) {
         return Err(());
     }
@@ -544,13 +574,12 @@ fn parse_wy(body: Value, page: u32) -> Result<SearchPage, ()> {
     if number(&body["code"]) != Some(200) {
         return Err(());
     }
-    let data = &body["data"];
-    let total = number(&data["totalCount"]).unwrap_or_default();
-    collect_tracks(data["resources"].as_array(), total, page, wy_track)
+    let result = &body["result"];
+    let total = number(&result["songCount"]).unwrap_or_default();
+    collect_tracks(result["songs"].as_array(), total, page, wy_track)
 }
 
-fn wy_track(entry: &Value) -> Option<Arc<Track>> {
-    let item = entry.get("baseInfo").and_then(|b| b.get("simpleSongData")).unwrap_or(entry);
+fn wy_track(item: &Value) -> Option<Arc<Track>> {
     let privilege = &item["privilege"];
     let maxbr = number(&privilege["maxbr"]).unwrap_or_default();
     let size_of = |key: &str| number(&item[key]["size"]).filter(|&n| n > 0).map(format_size);
@@ -889,24 +918,20 @@ mod tests {
 
         // 3. NetEase (wy): maps maxbr fallthrough + hires into ascending types and dt (ms) -> interval.
         let wy_row = json!({
-            "baseInfo": {
-                "simpleSongData": {
-                    "id": 29947420,
-                    "name": "Fade",
-                    "ar": [{"name": "Alan Walker"}],
-                    "al": {"id": 1, "name": "P0", "picUrl": "https://p1.music.126.net/a.jpg"},
-                    "dt": 1000,
-                    "privilege": {"maxbr": 1999000, "maxBrLevel": "hires"},
-                    "l": {"size": 1048576},
-                    "h": {"size": 2097152},
-                    "sq": {"size": 10485760},
-                    "hr": {"size": 20971520}
-                }
-            }
+            "id": 29947420,
+            "name": "Fade",
+            "ar": [{"name": "Alan Walker"}],
+            "al": {"id": 1, "name": "P0", "picUrl": "https://p1.music.126.net/a.jpg"},
+            "dt": 1000,
+            "privilege": {"maxbr": 1999000, "maxBrLevel": "hires"},
+            "l": {"size": 1048576},
+            "h": {"size": 2097152},
+            "sq": {"size": 10485760},
+            "hr": {"size": 20971520}
         });
         let wy_page = parse_source_page(
             "wy",
-            json!({"code": 200, "data": {"totalCount": 1, "resources": [wy_row]}}),
+            json!({"code": 200, "result": {"songCount": 1, "songs": [wy_row]}}),
             1,
         )
         .unwrap();
@@ -981,7 +1006,7 @@ mod tests {
             zzc_sign(r#"{"comm":{"ct":"19"}}"#),
             "zzc790be3fkydls8wd25ty3g8tneo6yjymkea23f3fe"
         );
-        let eapi = wy_eapi(WY_SEARCH_PATH, &json!({"keyword": "Fade"}));
+        let eapi = wy_eapi("/api/search/song/list/page", &json!({"keyword": "Fade"}));
         assert_eq!(
             eapi,
             "74A595527B7A1647174ADDB4F261E92F180F42F921F98E9D338C60DB20AF499CEA90E95FB2FDA117A0B5D8175C2F21E58373E20335FCAEFFFC254767452001FFDF6EEAFA9293AF7C6CC8E718741466295D866F31B4216E541BBA1515A215FEE8D76CFF0E76938EACAEF61FE01DBA83EB"

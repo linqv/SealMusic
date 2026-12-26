@@ -563,12 +563,17 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
         Event::State(s, seeked) => {
             let prev_duration = sync.duration_secs();
             *sync.state.borrow_mut() = Arc::clone(&s);
+            sync.settle_seek(&s);
             let new_duration = s.duration.as_secs_f32();
             display.set_current_song(s.track.as_deref().map(song).unwrap_or_default());
             playback.set_can_seek(s.can_seek());
             playback.set_paused(s.status != Status::Playing);
             playback.set_duration(new_duration);
-            let pos = seeked.unwrap_or_else(|| s.position_now()).as_secs_f32();
+            let pos = sync
+                .pending_seek_target()
+                .or(seeked)
+                .unwrap_or_else(|| s.position_now())
+                .as_secs_f32();
             set_progress(&playback, pos);
             playback.set_volume(s.volume);
             playback.set_loop_mode(s.loop_mode.into());
@@ -714,6 +719,14 @@ fn apply(ui: &MainWindow, event: Event, sync: &Rc<UiSync>) {
     }
 }
 
+/// A UI seek already shown on the progress bar but not yet confirmed by the worker.
+struct PendingSeek {
+    track: TrackId,
+    target: Duration,
+    /// `SeekTo` commands sent and not yet answered; the worker broadcasts once per command.
+    unanswered: u32,
+}
+
 struct UiSync {
     controls: Controls,
     state: RefCell<Arc<PlaybackState>>,
@@ -721,17 +734,50 @@ struct UiSync {
     timeline: RefCell<Rc<[LineTiming]>>,
     raw_lyrics: RefCell<Arc<[LyricLine]>>,
     liked: RefCell<HashSet<slint::SharedString>>,
+    pending_seek: RefCell<Option<PendingSeek>>,
     lyrics_projected: Cell<bool>,
     window_hidden: Cell<bool>,
 }
 
 impl UiSync {
     fn position_secs(&self) -> f32 {
-        self.state.borrow().position_now().as_secs_f32()
+        self.pending_seek_target()
+            .unwrap_or_else(|| self.state.borrow().position_now())
+            .as_secs_f32()
     }
 
     fn duration_secs(&self) -> f32 {
         self.state.borrow().duration.as_secs_f32()
+    }
+
+    fn pending_seek_target(&self) -> Option<Duration> {
+        self.pending_seek.borrow().as_ref().map(|seek| seek.target)
+    }
+
+    /// Holds `target` until the worker answers, so the bar does not fall back to the
+    /// stale snapshot position in between. Returns `false` if the snapshot rejects it.
+    fn hold_seek(&self, track: &TrackId, target: Duration) -> bool {
+        if !self.state.borrow().accepts_position(Some(track), target) {
+            return false;
+        }
+        let mut pending = self.pending_seek.borrow_mut();
+        let unanswered = pending.as_ref().map_or(0, |seek| seek.unanswered) + 1;
+        *pending = Some(PendingSeek {
+            track: track.clone(),
+            target,
+            unanswered,
+        });
+        true
+    }
+
+    fn settle_seek(&self, state: &PlaybackState) {
+        let mut pending = self.pending_seek.borrow_mut();
+        if let Some(seek) = pending.as_mut() {
+            seek.unanswered = seek.unanswered.saturating_sub(1);
+            if seek.unanswered == 0 || !state.accepts_position(Some(&seek.track), seek.target) {
+                *pending = None;
+            }
+        }
     }
 }
 
@@ -802,13 +848,23 @@ fn register_callbacks(
 
     let tx = controls.clone();
     let weak = ui.as_weak();
+    let sync_ref = Rc::clone(sync);
     ui.on_change_progress(move |seconds| {
-        if let (Some(ui), Ok(position)) = (weak.upgrade(), Duration::try_from_secs_f32(seconds)) {
-            let track = ui.global::<DisplayGlobal>().get_current_song().id;
-            if !track.is_empty() {
-                tx.send(Cmd::SeekTo(Some(TrackId(track)), position));
-            }
+        let (Some(ui), Ok(position)) = (weak.upgrade(), Duration::try_from_secs_f32(seconds))
+        else {
+            return;
+        };
+        let track = ui.global::<DisplayGlobal>().get_current_song().id;
+        if track.is_empty() {
+            return;
         }
+        let track = TrackId(track);
+        // The f32 round trip of the duration can land a few microseconds past the end.
+        let position = position.min(sync_ref.state.borrow().duration);
+        if sync_ref.hold_seek(&track, position) {
+            set_progress(&ui.global::<PlaybackGlobal>(), position.as_secs_f32());
+        }
+        tx.send(Cmd::SeekTo(Some(track), position));
     });
     let tx = controls.clone();
     let search_timer = Rc::new(slint::Timer::default());
@@ -1058,6 +1114,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         timeline: RefCell::new(Rc::from([])),
         raw_lyrics: RefCell::new(Arc::from([])),
         liked: RefCell::new(HashSet::new()),
+        pending_seek: RefCell::new(None),
         lyrics_projected: Cell::new(false),
         window_hidden: Cell::new(false),
     });

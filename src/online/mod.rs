@@ -3,6 +3,7 @@ mod local;
 mod media;
 mod search;
 mod stream;
+mod url_cache;
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use stream::{PreparedAudio, Stream};
 use url::Url;
+pub use url_cache::UrlCache;
 
 use crate::{
     library::{Track, TrackId, TrackOrigin},
