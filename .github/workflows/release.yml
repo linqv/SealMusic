@@ -1,4 +1,4 @@
-name: Linux Release
+name: Release
 
 on:
   push:
@@ -6,17 +6,48 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  arch-linux:
     if: github.event.deleted == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    container: archlinux:base-devel
+    timeout-minutes: 60
+
+    steps:
+      - name: Prepare Arch Linux build environment
+        run: |
+          pacman -Syu --needed --noconfirm git
+          useradd --create-home builder
+          echo 'builder ALL=(root) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
+
+      - name: Check out tagged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build and check Arch Linux package (x86_64)
+        working-directory: packager/arch
+        run: |
+          chown builder .
+          sudo -Hu builder makepkg --syncdeps --noconfirm
+
+      - name: Upload Arch Linux package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: arch-linux-x86_64
+          path: packager/arch/sealmusic-*-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  windows:
+    if: github.event.deleted == false
+    runs-on: windows-2025
+    timeout-minutes: 90
 
     steps:
       - name: Check out tagged source
@@ -24,37 +55,46 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux build dependencies
+      - name: Install stable Rust and cargo-packager
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libclang-dev zlib1g-dev \
-            libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libpulse-dev \
-            libfontconfig1-dev libwayland-dev libxkbcommon-dev
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo install cargo-packager --version 0.11.8 --locked
 
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustc --version
+      - name: Build Windows MSI (x86_64)
+        env:
+          SEALMUSIC_PACKAGE_ARCH: x64
+        run: ./packager/pack-msi.ps1
 
-      - name: Build and check release binary
-        run: |
-          cargo build --release --locked --timings
-          ./target/release/sealmusic --check-runtime
+      - name: Upload Windows MSI
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x86_64
+          path: target/release/SealMusic_*_x64.msi
+          if-no-files-found: error
 
-      - name: Prepare release assets
-        run: |
-          mkdir -p dist
-          cp target/release/sealmusic dist/sealmusic-linux-x86_64
-          cd dist
-          sha256sum sealmusic-linux-x86_64 > SHA256SUMS
+  release:
+    needs: [arch-linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create GitHub Release draft
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          sha256sum *.pkg.tar.zst *.msi > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             --verify-tag --draft --generate-notes \
             --title "SealMusic $GITHUB_REF_NAME" \
-            dist/sealmusic-linux-x86_64 dist/SHA256SUMS
+            *.pkg.tar.zst *.msi SHA256SUMS

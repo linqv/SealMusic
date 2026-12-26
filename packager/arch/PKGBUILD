@@ -1,0 +1,28 @@
+# Build the checked-out source tree, not a second copy from a release tag.
+_root="$startdir/../.."
+pkgname=sealmusic
+pkgver=$(awk -F '"' '/^version = / {gsub(/-/, "", $2); print $2; exit}' "$_root/Cargo.toml")
+pkgrel=1
+pkgdesc='Music player with lyrics and desktop media controls'
+arch=('x86_64')
+url='https://github.com/linqv/SealMusic'
+license=('GPL-3.0-only')
+depends=('alsa-lib' 'fontconfig' 'glibc' 'libgcc' 'libglvnd' 'libpipewire'
+         'libpulse' 'libxkbcommon' 'wayland' 'zlib')
+makedepends=('clang' 'rust')
+options=('!debug' '!lto')
+
+build() {
+    cd "$_root"
+    cargo build --release --locked --target-dir "$srcdir/target"
+}
+
+check() {
+    "$srcdir/target/release/sealmusic" --check-runtime
+}
+
+package() {
+    install -Dm755 "$srcdir/target/release/sealmusic" "$pkgdir/usr/bin/sealmusic"
+    install -Dm644 "$_root/packager/sealmusic.desktop" "$pkgdir/usr/share/applications/sealmusic.desktop"
+    install -Dm644 "$_root/ui/cover.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/sealmusic.png"
+}

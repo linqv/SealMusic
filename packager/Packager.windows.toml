@@ -1,7 +1,7 @@
 # The Windows packaging scripts supply this package version from Cargo.toml at runtime.
 product-name = "SealMusic"
 name = "SealMusic"
-before-packaging-command = "cargo build --release --manifest-path ../Cargo.toml"
+before-packaging-command = "cargo build --release --locked --manifest-path ../Cargo.toml"
 formats = ["nsis"]
 out-dir = "../target/release"
 binaries-dir = "../target/release"
