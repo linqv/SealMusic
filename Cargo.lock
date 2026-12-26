@@ -4821,7 +4821,7 @@ dependencies = [
 
 [[package]]
 name = "sealmusic"
-version = "0.7.2"
+version = "0.7.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
